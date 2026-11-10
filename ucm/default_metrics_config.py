@@ -49,6 +49,8 @@ _COUNTER_METRICS = [
     ("kv_transport_task_completion_timeouts_total", "Total KV transport task completion timeouts", {"prometheus_name": "kv:kv_transport_task_completion_timeouts_total"}),
     ("kv_transport_task_io_timeouts_total", "Total KV transport sub-batch IO timeouts", {"prometheus_name": "kv:kv_transport_task_io_timeouts_total"}),
     ("kv_transport_task_connection_errors_total", "Total KV transport connection errors", {"prometheus_name": "kv:kv_transport_task_connection_errors_total"}),
+    ("kv_test_bench_store_bytes_total", "Total successfully completed store payload bytes measured by kv-test bench", {"prometheus_name": "kv:kv_test_bench_store_bytes_total"}),
+    ("kv_test_bench_retrieve_bytes_total", "Total successfully completed retrieve payload bytes measured by kv-test bench", {"prometheus_name": "kv:kv_test_bench_retrieve_bytes_total"}),
     # END GENERATED KV counter
     (
         "cache_lookup_hit_blocks_total",
@@ -829,6 +831,12 @@ _HISTOGRAM_METRICS = [
     ("kv_transport_node_task_send_duration_seconds", "KV transport send duration by node", [0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0], {"prometheus_name": "kv:kv_transport_node_task_send_duration_seconds"}),
     ("kv_transport_node_task_completion_duration_seconds", "KV transport completion duration by node", [0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0], {"prometheus_name": "kv:kv_transport_node_task_completion_duration_seconds"}),
     ("kv_transport_task_e2e_duration_seconds", "KV transport task end-to-end duration from submit to completion", [0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0], {"prometheus_name": "kv:kv_transport_task_e2e_duration_seconds"}),
+    ("kv_transport_completion_first_poll_duration_seconds", "Send return to first eligible completion poll; includes worker wakeup and lock wait", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_first_poll_duration_seconds"}),
+    ("kv_transport_completion_poll_gap_seconds", "Maximum interval between eligible polls within each task; zero for a single poll", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_poll_gap_seconds"}),
+    ("kv_transport_completion_poll_lock_wait_seconds", "Accumulated task mutex acquisition time across eligible completion polls", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_poll_lock_wait_seconds"}),
+    ("kv_transport_completion_response_wait_seconds", "Send return to observing the last matching response CID; includes remote, return path and host polling delay, not pure server time", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_response_wait_seconds"}),
+    ("kv_transport_completion_response_process_seconds", "Accumulated response decode, status handling and resource release duration per task", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_response_process_seconds"}),
+    ("kv_transport_completion_notify_duration_seconds", "Result construction, completion callback and task removal duration after transport completion", [0.000001, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.0002, 0.0003, 0.0005, 0.00075, 0.001, 0.002, 0.005, 0.01, 0.1, 1.0], {"prometheus_name": "kv:kv_transport_completion_notify_duration_seconds"}),
     # END GENERATED KV histogram
     (
         "save_duration",

@@ -1,7 +1,7 @@
 /**
  * MIT License
  *
- * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -380,6 +380,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
 {
     if (!task) { return false; }
 
+    const auto lockStartedAt = metrics::StartMetricTimer();
     bool done = false;
     {
         std::lock_guard<std::mutex> lock(task->mutex);
@@ -388,13 +389,42 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
         }
         if (task->subBatchContexts->empty()) { return false; }
 
-        if (std::chrono::steady_clock::now() >= task->deadline) {
+        const auto pollAt = std::chrono::steady_clock::now();
+        if (lockStartedAt) {
+            task->pollLockWaitSeconds +=
+                std::chrono::duration<double>(pollAt - *lockStartedAt).count();
+            if (task->firstPollAt == std::chrono::steady_clock::time_point{}) {
+                task->firstPollAt = pollAt;
+            } else {
+                task->maxPollGapSeconds =
+                    std::max(task->maxPollGapSeconds,
+                             std::chrono::duration<double>(pollAt - task->lastPollAt).count());
+            }
+            task->lastPollAt = pollAt;
+        }
+        if (pollAt >= task->deadline) {
             metrics::UpdateStats(KV_METRIC("kv_transport_task_completion_timeouts_total"), 1.0);
             const auto timeoutStatus =
                 Status::Error(StatusCode::TIMEOUT, "transport task execution timeout");
             std::fill(task->entryStatus.begin(), task->entryStatus.end(), timeoutStatus);
             for (auto& subBatchContext : *task->subBatchContexts) {
                 if (subBatchContext.state == TransportSubBatchState::COMPLETED) { continue; }
+
+                std::uint16_t completedCid = 0;
+                const void* responseData =
+                    reinterpret_cast<void*>(subBatchContext.flagBuffer.local_addr);
+                (void)protocolManager_.PollResponseCid(responseData, completedCid);
+                const auto channelId = subBatchContext.channel == nullptr
+                                           ? 0
+                                           : subBatchContext.channel->GetChannelId();
+                KV_ERROR(
+                    "Transport task completion timeout task_id={} expected_cid={} actual_cid={} "
+                    "channel_id={} task_age_us={} timeout_ms={}",
+                    task->taskId, subBatchContext.cid, completedCid, channelId,
+                    std::chrono::duration_cast<std::chrono::microseconds>(pollAt -
+                                                                          task->submittedAt)
+                        .count(),
+                    config_.timeoutMs);
 
                 std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
                           timeoutStatus);
@@ -424,13 +454,30 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                 }
                 if (completedCid == 0 || completedCid != subBatchContext.cid) { continue; }
 
+                const auto responseObservedAt = metrics::StartMetricTimer();
+                if (responseObservedAt) {
+                    task->lastResponseObservedAt = *responseObservedAt;
+                    ++task->responsesObserved;
+                }
+                auto recordResponseProcessing = [&]() {
+                    if (const auto seconds = metrics::ElapsedSeconds(responseObservedAt)) {
+                        task->responseProcessSeconds += *seconds;
+                    }
+                };
+
                 KvResponse response;
                 const auto batchNumber =
                     static_cast<std::uint16_t>(subBatchContext.entryStatus.size());
                 if (const auto status = protocolManager_.UnpackResponse(
                         responseData, ToKvOpcode(subBatchContext.opType), batchNumber, response);
                     !status.ok()) {
+                    KV_ERROR(
+                        "Transport response decode failed task_id={} node_id={} op_type={} "
+                        "cid={} code={} message={}",
+                        task->taskId, config_.nodeId, static_cast<int>(subBatchContext.opType),
+                        completedCid, static_cast<int>(status.code), status.message);
                     completeWithError(status);
+                    recordResponseProcessing();
                     continue;
                 }
 
@@ -443,6 +490,22 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                 const auto status = subBatchContext.status.ok() || queryResultBufferStatus
                                         ? Status::OK()
                                         : subBatchContext.status;
+                if (!status.ok()) {
+                    KV_ERROR(
+                        "Transport response failed task_id={} node_id={} op_type={} cid={} "
+                        "cqe_status=0x{:x} code={} message={} result_count={} first_result=0x{:x} "
+                        "flag_local_addr=0x{:x} "
+                        "flag_device_addr=0x{:x} task_age_us={}",
+                        task->taskId, config_.nodeId, static_cast<int>(subBatchContext.opType),
+                        completedCid, response.status, static_cast<int>(status.code),
+                        status.message, response.result_buffer.size(),
+                        response.result_buffer.empty() ? 0U : response.result_buffer.front(),
+                        subBatchContext.flagBuffer.local_addr,
+                        subBatchContext.flagBuffer.device_addr,
+                        std::chrono::duration_cast<std::chrono::microseconds>(pollAt -
+                                                                              task->submittedAt)
+                            .count());
+                }
                 if (status.code == StatusCode::CQE_INTERNAL_ERROR ||
                     status.code == StatusCode::CQE_IO_TIMEOUT) {
                     if (status.code == StatusCode::CQE_IO_TIMEOUT) {
@@ -453,6 +516,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                     connManager_->ReportSuccess(subBatchContext.channel);
                 }
                 CompleteSubBatch(*task, subBatchContext, status);
+                recordResponseProcessing();
             }
             task->TryFinalizeFromSubBatches();
         }
