@@ -1,4 +1,4 @@
-﻿// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "kv_client_runner.h"
 #include <algorithm>
 #include <unordered_set>
@@ -270,6 +270,11 @@ Status KvClientRunner::RetrieveAsync(const BufferSet& buffers, SubmitMode submit
     if (client_ == nullptr) { return Status::Error(kExitInvalidArgument, "asu client is null"); }
     (void)submitMode;
     return SubmitEntriesAsync(*client_, buffers.entries, SubmitLoad, "retrieve", taskId);
+}
+
+bool KvClientRunner::Check(kv::TaskId taskId)
+{
+    return client_ != nullptr && client_->Check(taskId);
 }
 
 Status KvClientRunner::Wait(kv::TaskId taskId, std::uint64_t timeoutMs, CommandResult& result)

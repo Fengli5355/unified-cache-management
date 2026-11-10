@@ -114,7 +114,7 @@ Supported commands:
 | `batch-retrieve` | Retrieves all selected entries in one ASU client call. |
 | `power-cycle prepare` | Same execution path as `batch-store`/store-like commands. |
 | `power-cycle verify` | Same execution path as retrieve-like commands and always performs value consistency checking. |
-| `bench` | Runs an asynchronous, interval-driven benchmark for `store`, `retrieve`, `batch-store`, `batch-retrieve`, or `mix`. |
+| `bench` | Runs a synchronous, interval-paced benchmark for `store`, `retrieve`, `batch-store`, `batch-retrieve`, or `mix`. |
 
 ## Common options
 
@@ -165,7 +165,7 @@ For `bench`, data generation is separate:
 
 - key prefix defaults to `bench-key-` when `kv.key_prefix` is empty
 - value bytes are filled from `(index + byteIndex + seed) & 0xFF`
-- key count is at least `concurrency * entries_per_operation * 16`
+- cycle key count is `bench.cycle_key_count`, or `entries_per_operation * 16` when zero
 
 ## Config file
 
@@ -359,8 +359,13 @@ These fields are parsed by `kv-test` itself:
 | `kv.count` | Default count for count-based generation. |
 | `limits.memory_max_bytes` | Maximum value payload bytes held by kv-test. For normal commands this limits generated value bytes. For `bench`, this limits the reusable buffer pool. Default is 4 GiB. |
 | `bench.io_size` | Bench value size for one key. Must not exceed the protocol 24-bit length limit `0xFFFFFF`. |
-| `bench.io_interval_us` | Interval between asynchronous I/O submissions in microseconds. Must be greater than zero. |
-| `bench.concurrency` | Number of completion waiter threads and reusable benchmark buffer slots. |
+| `bench.io_interval_us` | Minimum interval between batch submission starts in microseconds. Each batch waits for completion before the next submission. Must be greater than zero. |
+| `bench.concurrency` | Retained for compatibility; effective in-flight count is derived from execution mode. |
+| `bench.execution_mode` | `sync` (default) or `async`; CLI: `--execution-mode`. |
+| `bench.key_mode` | `cycle` (default) or `unique`; CLI: `--key-mode`. |
+| `bench.cycle_key_count` | Exact cycle key range size; `0` (default) selects `16 * entries_per_operation`. CLI: `--cycle-key-count <positive n>`. Ignored in unique mode. |
+| `bench.key_prefix` | Bench key prefix, default `b`; CLI: `--prefix`. Independent of `kv.key_prefix`. |
+| `bench.seed` | Bench value generation seed, default `0`; CLI: `--seed`. Independent of `kv.seed`. |
 | `bench.duration_sec` | Measured benchmark duration. Must be greater than zero. |
 | `bench.warmup_sec` | Warmup duration. |
 | `bench.read_ratio` | Read ratio used by `bench mix`. |
@@ -596,15 +601,55 @@ Requirements:
   zero.
 - For `mix`, `read_ratio + write_ratio` must equal `100`.
 
-The benchmark runner submits one asynchronous task every `bench.io_interval_us`.
-Submission does not wait for the preceding task to complete. Completion waiters
-collect results in the background, and the runner drains all outstanding tasks
-after the final submission.
+The default `bench.execution_mode=sync` submits one batch and waits for completion
+before submitting the next, using one reusable buffer slot. `bench.io_interval_us`
+is the minimum interval between submission starts: a slow IO delays the next
+submission until completion. Single-key versus batch protocol selection is
+independent of this scheduling mode.
 
-Bench starts with `concurrency` reusable buffer slots. If every slot is still in
-flight when the next interval expires, the pool grows instead of delaying the
-submission. Completed tasks return their slots to the pool. Pool growth remains
-subject to `limits.memory_max_bytes`.
+Set `bench.execution_mode=async` or `--execution-mode async` to submit at
+`bench.io_interval_us` (CLI: `--io-interval-us`) while earlier requests are
+in flight. The fixed buffer pool is sized before the run:
+
+`base = ceil(wait_timeout_ms * 1000 / io_interval_us)`
+
+`max_inflight = base + ceil(base * 0.10)`
+
+Each slot holds one request's payload (`batch_size * io_size` for batch IO).
+For example, timeout 100 ms and interval 1000 us allocate 110 slots. Pool size
+is checked against `limits.memory_max_bytes`; it never grows during a run.
+Client/transport in-flight limits must also accommodate the intended load.
+The summary reports effective `max_inflight` as concurrency; `bench.concurrency`
+is retained for configuration compatibility and does not size the pool.
+
+The scheduler consumes completed tasks, and consumes expired tasks with a short
+Wait (at most 1 ms) before recording TIMEOUT and returning their slots. Under the
+Client/Server timeout contract no remote reads or writes occur after Client
+timeout. There is no extra Check loop after a timeout. Submission/completion
+errors are counted and subsequent requests continue. Pending requests are
+collected before a phase ends or the registered buffers are released. Real
+submission timing depends on OS scheduling, completion collection and API cost;
+missed intervals are not replayed in a burst.
+
+`bench.key_mode=cycle` (default) cycles over indexes `0` through
+`bench.cycle_key_count - 1`. Zero selects `16 * entries_per_operation`.
+Set `--cycle-key-count 1000` to cycle through exactly 1000 keys. A batch
+is shortened at the cycle boundary, then the next request resumes at index zero.
+The range does not use `kv.count`; `--count` still controls total benchmark IOs.
+Bench data comes from `bench.key_prefix`, `bench.seed` and `bench.io_size`;
+`kv.*` fields apply to non-bench commands and do not supply bench defaults.
+`bench.key_mode=unique` or `--key-mode unique` assigns monotonically increasing
+key indexes across warmup and measurement, including every entry of a batch.
+Only keys change before submission; the slot's allocated value buffer is reused.
+Keys are unique within one run; use a different `--prefix` for different
+processes or runs. Unique reads require the corresponding keys to be populated
+in advance; changing keys does not itself guarantee distinct physical disk
+locations, which are chosen by the storage backend. Prefix plus decimal index
+must fit the KV key length limit.
+
+Measured runs with errors return failure while retaining successful-operation
+statistics and the final progress window. Warmup results are excluded from
+measured statistics.
 
 With `--progress`, bench prints one measured progress line per second instead
 of rewriting a terminal line. The final summary and report output are still
