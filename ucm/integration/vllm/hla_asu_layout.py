@@ -3,10 +3,13 @@
 
 import hashlib
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,9 @@ class CompactTask:
     children: list = field(default_factory=list)
     done: bool = False
     error: Exception | None = None
+    trace_id: int = 0
+    operation: str = ""
+    kinds: list = field(default_factory=list)
 
 
 class CompactStoreRouter:
@@ -116,9 +122,11 @@ class CompactStoreRouter:
 
     supports_distributed_backend_load = True
 
-    def __init__(self, layout, stores):
+    def __init__(self, layout, stores, context=""):
         self.layout, self.stores = layout, stores
         self.routes = {}
+        self.context = context
+        self._sequence = 0
 
     def bind(self, keys, blocks, groups, addresses):
         # A checkpoint can target several physical slots in the same batch.
@@ -141,18 +149,37 @@ class CompactStoreRouter:
         for key, row in zip(keys, addresses):
             gid, block = self.routes[key, tuple(row)]
             kind = self.layout.groups[gid].kind
-            out_keys, rows = batches.setdefault(kind, ([], []))
+            out_keys, rows, sources = batches.setdefault(kind, ([], [], []))
             out_keys.extend(self.layout.keys(key, gid))
             rows.extend(self.layout.addresses(gid, block))
-        task = CompactTask()
+            sources.append((gid, block))
+        self._sequence += 1
+        task = CompactTask(trace_id=self._sequence, operation=operation)
         try:
-            for kind, (out_keys, rows) in batches.items():
+            for kind, (out_keys, rows, sources) in batches.items():
                 store = self.stores[kind]
                 options = {}
                 if operation == "load_data":
                     options["distribute_backend_load"] = (
                         distribute_backend_load and kind == "attention"
                     )
+                logger.info(
+                    "[HLA_ASU] io.submit.begin %s task=%d op=%s kind=%s "
+                    "entries=%d bytes=%d segments=%d first_key=%s first_addrs=%s "
+                    "event=%s distributed=%s first_group_blocks=%s",
+                    self.context,
+                    task.trace_id,
+                    operation,
+                    kind,
+                    len(out_keys),
+                    len(out_keys) * sum(self.layout.sizes[kind]),
+                    len(self.layout.sizes[kind]),
+                    out_keys[0].hex(),
+                    [hex(int(addr)) for addr in rows[0]],
+                    prerequisite_handle,
+                    options.get("distribute_backend_load", False),
+                    sources[:4],
+                )
                 child = getattr(store, operation)(
                     out_keys,
                     [0] * len(out_keys),
@@ -161,7 +188,22 @@ class CompactStoreRouter:
                     **options,
                 )
                 task.children.append((store, child))
+                task.kinds.append(kind)
+                logger.info(
+                    "[HLA_ASU] io.submit.done %s task=%d op=%s kind=%s",
+                    self.context,
+                    task.trace_id,
+                    operation,
+                    kind,
+                )
         except Exception as error:
+            logger.exception(
+                "[HLA_ASU] io.submit.failed %s task=%d op=%s kind=%s",
+                self.context,
+                task.trace_id,
+                operation,
+                kind,
+            )
             task.error = error
             # A partial submission must drain before the parent may free its buffers.
             self._drain(task)
@@ -174,17 +216,38 @@ class CompactStoreRouter:
     def dump_data(self, *args, **kwargs):
         return self._submit("dump_data", *args, **kwargs)
 
-    @staticmethod
-    def _drain(task):
+    def _drain(self, task):
         if task.done:
             return
-        for store, child in task.children:
+        for kind, (store, child) in zip(task.kinds, task.children):
             try:
                 store.wait(child)
+                logger.info(
+                    "[HLA_ASU] io.child.complete %s task=%d op=%s kind=%s",
+                    self.context,
+                    task.trace_id,
+                    task.operation,
+                    kind,
+                )
             except Exception as error:
+                logger.exception(
+                    "[HLA_ASU] io.wait.failed %s task=%d op=%s kind=%s",
+                    self.context,
+                    task.trace_id,
+                    task.operation,
+                    kind,
+                )
                 if task.error is None:
                     task.error = error
         task.done = True
+        logger.info(
+            "[HLA_ASU] io.complete %s task=%d op=%s status=%s children=%d",
+            self.context,
+            task.trace_id,
+            task.operation,
+            "error" if task.error is not None else "ok",
+            len(task.children),
+        )
 
     def wait(self, task):
         self._drain(task)
@@ -195,10 +258,17 @@ class CompactStoreRouter:
         if task.done:
             return True
         ready = True
-        for store, child in task.children:
+        for kind, (store, child) in zip(task.kinds, task.children):
             try:
                 ready = store.check(child) and ready
             except Exception as error:
+                logger.exception(
+                    "[HLA_ASU] io.check.failed %s task=%d op=%s kind=%s",
+                    self.context,
+                    task.trace_id,
+                    task.operation,
+                    kind,
+                )
                 task.error = task.error or error
         if task.error is not None:
             self._drain(task)

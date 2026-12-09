@@ -43,7 +43,7 @@ KDA Store 每个 key 保存一层在指定边界的状态。按 spec 的 `shapes
 padding；所有 KDA 层必须具有相同的状态格式。valuesize 是一层所有状态分量的字节数之和。
 12 层组和 11 层组分别展开成 12、11 个等长条目。
 
-启动时 `Compact ASU attention/state` 日志打印两个 nsid、valuesize 和传输段长度。
+启动时 `[HLA_ASU] store.create.begin` 日志打印两个 nsid、valuesize 和传输段长度。
 真实 ASU 必须提前以对应 valuesize 创建 namespace。不要沿用旧统一布局的 namespace。
 TP、MTP、dtype 或恢复状态配置改变时重新核对 valuesize。
 
@@ -82,3 +82,34 @@ python -m pytest --confcutdir=test/suites/Unit \
 并比较确定性输出。进一步删除一个 KDA 层条目，确认该 checkpoint 不再被接受；
 注入保存/加载错误，确认所有已提交 IO 完成后才回收 buffer。
 MTP 开启与关闭分别测试。CPU fake Store 测试不能代替真实 NPU/ASU 路径验证。
+
+## 测试环境日志验收
+
+设置 `UCM_LOG_LEVEL=info`，从各进程日志中搜索 `[HLA_ASU]`。所有标记默认 INFO，
+失败标记为 ERROR 并附带异常堆栈。日志不打印 prompt 或完整 key 列表。
+
+| 操作/位置 | 应看到的标记 | 核对内容 |
+| --- | --- | --- |
+| scheduler/worker 初始化 | `layout.ready` | 相同配置的格式指纹、两个 valuesize 一致；groups 列出类型与层数 |
+| 每个角色的双 Store 创建 | `store.create.begin` → `store.create.done`，attention/state 各一对 | 每个 Store 仅一个 nsid；worker regions 和 registered_bytes 非零，scheduler 为零 |
+| worker 注册缓存 | `memory.bind.begin` → 各个 `memory.bind.group` → `memory.bind.done` | 每个 cacheable group 都出现，全部层完成地址绑定；segments 显示首层基址和实际 block stride |
+| 外部查询 | `lookup.begin` → `lookup.done` | request、已有 token、外部命中 token/LCM block；两个 Store 的查询次数、条目数和命中数 |
+| 冷请求持久化 | `dump.plan` → 各 Store 的 `io.submit.begin/done` → `io.child.complete` → `io.complete status=ok` | 对应 rank 的组路由、物理 block、展开后条目数、传输字节数、事件句柄 |
+| 清理 HBM 后外部恢复 | `load.plan` → `op=load_data` 的上述 IO 标记 | Attention 和 KDA 实际恢复完成；KDA distributed=false；无需以反复 check 日志判断进度 |
+
+`io.submit.done` 只表示下发成功，不能代替 `io.child.complete` 和聚合的
+`io.complete status=ok`。`task` 编号在每个 worker/Router 内递增，用 pid、tp_rank
+和 task 组合关联；`load.plan`/`dump.plan` 提供 request 与该批 IO 的对应关系。
+`io.submit.begin` 包含首条目的 wire key 与地址行，可与 ASU 层日志交叉核对。
+`store.create.done` 表示底层构造正常返回，真实 ASU 内存注册仍可结合底层日志核对。
+
+`lookup.done` 的 attention/state 统计是本次查询的累计值；state 可能尝试多个候选边界。
+`last_missing` 最多显示四个 `(gid, layer, wire_key)`，来自两个 Store 各自最后一次查询，
+用于解释未命中。冷缓存的 miss 正常；有 HBM 命中时可能完全没有外部 load。
+只有清理 HBM 后确实命中外部存储，才能覆盖恢复代码。短请求、未满足持久化阈值或
+未形成可保存边界时，不一定会产生 dump。MLA dump 在 TP 间分摊，不要求各 rank 条目数相同。
+
+故障时先找 `.failed`，定位 role/rank、task、op 和 kind，再检查该任务是否排空并输出
+`io.complete status=error`。地址绑定失败可能停在 `memory.bind.begin` 后，由启动异常
+堆栈报告具体层。所有日志路径通过只证明代码执行及 IO 返回成功；还需比较外部恢复前后
+的确定性推理输出，确认内容正确。

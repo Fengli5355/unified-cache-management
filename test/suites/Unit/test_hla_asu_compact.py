@@ -4,6 +4,7 @@
 import ast
 import copy
 import importlib.util
+import logging
 import math
 import sys
 from pathlib import Path
@@ -124,6 +125,8 @@ def test_checkpoint_requires_every_layer_and_rekeys_after_restart():
     assert view.lookup([b"s", b"t"]) == [True, True]
     del store.values[geometry.keys(b"s", 1)[1]]
     assert view.lookup([b"s", b"t"]) == [False, True]
+    assert view.stats == dict(calls=2, group_keys=4, wire_keys=6, wire_hits=5)
+    assert view.last_missing == [(1, "kda1", geometry.keys(b"s", 1)[1].hex())]
     assert layout().keys(b"s", 1) == geometry.keys(b"s", 1)
     assert geometry.keys(b"rank1-s", 1) != geometry.keys(b"s", 1)
     assert geometry.keys(b"s", 1)[0] != b"s"
@@ -169,6 +172,44 @@ def test_pending_child_keeps_aggregate_pending():
     r.stores["state"].ready = True
     assert r.check(task)
     r.wait(task)
+
+
+def test_io_trace_distinguishes_submission_from_completion(caplog):
+    caplog.set_level(logging.INFO, logger=module.__name__)
+    r = router()
+    r.context = "tp_rank=7 device=7"
+    r.bind([b"a", b"s"], [0, 0], [0, 1], [[], []])
+    task = r.load_data([b"a", b"s"], [0, 0], [[], []])
+    assert (
+        "io.submit.done tp_rank=7 device=7 task=1 op=load_data kind=state"
+        in caplog.text
+    )
+    assert "io.complete" not in caplog.text
+    r.wait(task)
+    assert "status=ok children=2" in caplog.text
+    assert caplog.text.count("io.child.complete") == 2
+    r.wait(task)
+    assert caplog.text.count("io.complete") == 1
+
+
+@pytest.mark.parametrize("failure", ["fail_submit", "fail_wait", "fail_check"])
+def test_io_error_trace_identifies_failed_store_and_drained_task(caplog, failure):
+    caplog.set_level(logging.INFO, logger=module.__name__)
+    r = router()
+    r.bind([b"a", b"s"], [0, 0], [0, 1], [[], []])
+    r.stores["state"].__dict__[failure] = True
+    with pytest.raises(RuntimeError):
+        task = r.load_data([b"a", b"s"], [0, 0], [[], []])
+        if failure == "fail_check":
+            r.check(task)
+        r.wait(task)
+    phase = {"fail_submit": "submit", "fail_wait": "wait", "fail_check": "check"}[
+        failure
+    ]
+    assert f"io.{phase}.failed" in caplog.text
+    assert "kind=state" in caplog.text
+    assert "status=error" in caplog.text
+    assert r.stores["attention"].waits == [1]
 
 
 def test_same_checkpoint_can_load_into_two_running_slots():
@@ -244,6 +285,7 @@ def connector_class():
             self._is_pp = False
             self._role = role
             self.device_id = 3
+            self.tp_rank = 0
             self.unique_id = "engine"
             self.blocks_per_chunk = 1
             self.launch_config = config.launch
@@ -286,7 +328,7 @@ def connector_class():
             spec, "prefix_cacheable", True
         ),
         UcmConnectorFactoryV1=NS(create_connector=create),
-        logger=NS(info=lambda *a: None),
+        logger=logging.getLogger("hla_asu_connector_test"),
     )
     tree = ast.parse((DIRECTORY / "hla_asu_connector.py").read_text())
     nodes = [n for n in tree.body if isinstance(n, ast.ClassDef)]

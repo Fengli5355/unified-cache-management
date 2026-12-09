@@ -28,6 +28,8 @@ class _QueryView:
 
     def __init__(self, layout, store, gids):
         self.layout, self.store, self.gids = layout, store, gids
+        self.stats = dict(calls=0, group_keys=0, wire_keys=0, wire_hits=0)
+        self.last_missing = []
 
     def lookup(self, keys):
         gids = self.gids * len(keys) if len(self.gids) == 1 else self.gids
@@ -37,8 +39,25 @@ class _QueryView:
         flags = self.store.lookup([key for group in expanded for key in group])
         if len(flags) != sum(map(len, expanded)):
             raise RuntimeError("Compact ASU returned an incomplete lookup result.")
+        self.stats["calls"] += 1
+        self.stats["group_keys"] += len(keys)
+        self.stats["wire_keys"] += len(flags)
+        self.stats["wire_hits"] += sum(bool(flag) for flag in flags)
+        self.last_missing = []
         result, offset = [], 0
-        for group in expanded:
+        for gid, group in zip(gids, expanded):
+            labels = (
+                self.layout.groups[gid].names
+                if self.layout.groups[gid].kind == "state"
+                else ("attention",)
+            )
+            self.last_missing.extend(
+                (gid, label, key.hex())
+                for label, key, hit in zip(
+                    labels, group, flags[offset : offset + len(group)]
+                )
+                if not hit
+            )
             result.append(all(flags[offset : offset + len(group)]))
             offset += len(group)
         return result
@@ -65,6 +84,9 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
         self._defer_scheduler_store = True
         self._compact_stores = {}
         super().__init__(vllm_config, role, kv_cache_config)
+        self._trace_context = (
+            f"role={role} tp_rank={self.tp_rank} device={self.device_id}"
+        )
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
         if model_type not in ("glm5_next", "glm5_next_text"):
             raise ValueError("hla_asu_compact supports only GLM-5.3-Flash.")
@@ -89,6 +111,16 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
                 "kv_ns_ids must be [attention_nsid, state_nsid], distinct."
             )
         self.compact_layout = self._make_compact_layout(kv_cache_config)
+        logger.info(
+            "[HLA_ASU] layout.ready %s format=%s groups=%s values=%s",
+            self._trace_context,
+            self.compact_layout.format_id.hex(),
+            {
+                gid: (group.kind, len(group.names))
+                for gid, group in self.compact_layout.groups.items()
+            },
+            {kind: sum(sizes) for kind, sizes in self.compact_layout.sizes.items()},
+        )
         if role == KVConnectorRole.SCHEDULER:
             self.store = self._create_store(None)
 
@@ -194,21 +226,41 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
                 config.pop("gpu_kv_buffer_addrs", None)
                 config.pop("gpu_kv_buffer_sizes", None)
             logger.info(
-                "Compact ASU %s: nsid=%s, value_size=%s, tensor_sizes=%s",
+                "[HLA_ASU] store.create.begin %s kind=%s nsid=%s "
+                "value_size=%s tensor_sizes=%s regions=%d registered_bytes=%d",
+                self._trace_context,
                 kind,
                 config["kv_ns_ids"][0],
                 config["block_size"],
                 config["tensor_size_list"],
+                len(config.get("gpu_kv_buffer_addrs", [])),
+                sum(config.get("gpu_kv_buffer_sizes", [])),
             )
-            stores[kind] = UcmConnectorFactoryV1.create_connector(
-                base["ucm_connector_name"],
-                config,
-                base.get("ucm_connector_module_path"),
+            try:
+                stores[kind] = UcmConnectorFactoryV1.create_connector(
+                    base["ucm_connector_name"],
+                    config,
+                    base.get("ucm_connector_module_path"),
+                )
+            except Exception:
+                logger.exception(
+                    "[HLA_ASU] store.create.failed %s kind=%s nsid=%s",
+                    self._trace_context,
+                    kind,
+                    config["kv_ns_ids"][0],
+                )
+                raise
+            logger.info(
+                "[HLA_ASU] store.create.done %s kind=%s nsid=%s",
+                self._trace_context,
+                kind,
+                config["kv_ns_ids"][0],
             )
         self._compact_stores = stores
-        return CompactStoreRouter(layout, stores)
+        return CompactStoreRouter(layout, stores, self._trace_context)
 
     def register_kv_caches(self, kv_caches):
+        logger.info("[HLA_ASU] memory.bind.begin %s", self._trace_context)
         super().register_kv_caches(kv_caches)
         self.compact_layout.bind_memory(self.kv_caches, self.kv_cache_layout)
         for gid, group in self.compact_layout.groups.items():
@@ -217,8 +269,35 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
                 if group.kind == "attention"
                 else len(group.names) * sum(self.compact_layout.sizes["state"])
             )
+            logger.info(
+                "[HLA_ASU] memory.bind.group %s gid=%d kind=%s layers=%d "
+                "group_bytes=%d first_layer=%s segments=%s",
+                self._trace_context,
+                gid,
+                group.kind,
+                len(group.names),
+                self.kv_cache_layout.direct_group_bytes[gid],
+                group.names[0],
+                [
+                    (hex(base), stride)
+                    for base, stride in self.compact_layout.segments[group.names[0]]
+                ],
+            )
+        logger.info(
+            "[HLA_ASU] memory.bind.done %s layers=%d format=%s",
+            self._trace_context,
+            len(self.compact_layout.segments),
+            self.compact_layout.format_id.hex(),
+        )
 
     def _lookup_all_stages(self, num_computed_tokens, group_block_ids, request_id):
+        logger.info(
+            "[HLA_ASU] lookup.begin %s request=%s computed_tokens=%d group_keys=%s",
+            self._trace_context,
+            request_id,
+            num_computed_tokens,
+            [len(keys) for keys in group_block_ids],
+        )
         manager = self.group_manager
         attn_gid = manager.full_attn_groups[0].group_id
         attn = _QueryView(
@@ -229,22 +308,42 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
             self._compact_stores["state"],
             [group.group_id for group in manager.state_groups],
         )
-        return manager.lookup_external_hit_tokens(
+        result = manager.lookup_external_hit_tokens(
             num_computed_tokens,
             group_block_ids,
             lambda keys: self._rank_consistency.lookup_on_prefix(attn, keys),
             lambda keys: self._rank_consistency.lookup_all(state, keys),
         )
+        logger.info(
+            "[HLA_ASU] lookup.done %s request=%s external_tokens=%s lcm_blocks=%s "
+            "attention=%s state=%s last_missing=%s",
+            self._trace_context,
+            request_id,
+            result[0],
+            result[1],
+            attn.stats,
+            state.stats,
+            (attn.last_missing + state.last_missing)[:4],
+        )
+        return result
 
     def _prepare_load_plan(self, metadata):
         super()._prepare_load_plan(metadata)
         self.store.routes.clear()
-        for _, _, keys, blocks, groups in self.request_data:
+        for request_id, _, keys, blocks, groups in self.request_data:
             self.store.bind(
                 keys,
                 blocks,
                 groups,
                 self.kv_cache_layout.extract_block_addrs(blocks, groups),
+            )
+            logger.info(
+                "[HLA_ASU] load.plan %s request=%s keys=%d groups=%s first_blocks=%s",
+                self._trace_context,
+                request_id,
+                len(keys),
+                {gid: groups.count(gid) for gid in set(groups)},
+                blocks[:4],
             )
 
     def _ensure_dump_plan(self):
@@ -258,6 +357,15 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
                 plan[2],
                 self.kv_cache_layout.extract_block_addrs(plan[1], plan[2]),
             )
+            if plan[0]:
+                logger.info(
+                    "[HLA_ASU] dump.plan %s requests=%s keys=%d groups=%s first_blocks=%s",
+                    self._trace_context,
+                    sorted(plan[3]),
+                    len(plan[0]),
+                    {gid: plan[2].count(gid) for gid in set(plan[2])},
+                    plan[1][:4],
+                )
         return plan
 
     def _prefetch_direct_hit_key_hotness(self, *args):
