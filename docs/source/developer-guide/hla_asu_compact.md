@@ -4,7 +4,8 @@
 
 这是个人分支上的显式启用功能。默认 HLA 和 StoreV1 接口保持不变。
 实现位于 `ucm/integration/vllm/hla_asu_connector.py` 和
-`ucm/integration/vllm/hla_asu_layout.py`。
+`ucm/integration/vllm/hla_asu_layout.py`；逐层扩展位于
+`ucm/integration/vllm/hla_asu_layerwise_connector.py`。
 
 ## 配置和支持范围
 
@@ -33,14 +34,14 @@ wire 格式。即使 PP=1 也进行握手；各 worker 必须报告一致的格�
 `handshake.wait`，随后是 scheduler 的 `layout.ready`、双 Store 创建和 `handshake.done`。
 这时 scheduler 与 worker 的 `format`、valuesize 必须一致。
 
-首版仅支持 GLM-5.3-Flash、一个 Attention 缓存组、align 模式的同构 KDA 层、
-非 layerwise、PP=PCP=DCP=1、直接 ASU pipeline。独立 draft cache group、
+支持 GLM-5.3-Flash、一个 Attention 缓存组、align 模式的同构 KDA 层、
+direct 或 Ascend layerwise、PP=PCP=DCP=1、直接 ASU pipeline。独立 draft cache group、
 lite/monitor 模式、不同 KDA 状态维度或 dtype、非 512 字节对齐的传输段会报错。
 嵌入式 MTP 仅在其缓存仍满足上述结构时可用，需单独做设备验证。
 
 ## 固定条目格式
 
-Attention Store 每个 key 保存一个 Attention group 的页面，包含 MLA 和 indexer。
+Direct 模式下，Attention Store 每个 key 保存一个 Attention group 的页面，包含 MLA 和 indexer。
 只包含该组的实际页面，不包含 KDA 列；Attention 页内的 padding 和 scale 格式保留。
 valuesize 是该组所有层 `page_size_bytes` 的总和。
 
@@ -52,6 +53,41 @@ padding；所有 KDA 层必须具有相同的状态格式。valuesize 是一层�
 启动时 `[HLA_ASU] store.create.begin` 日志打印两个 nsid、valuesize 和传输段长度。
 真实 ASU 必须提前以对应 valuesize 创建 namespace。不要沿用旧统一布局的 namespace。
 TP、MTP、dtype 或恢复状态配置改变时重新核对 valuesize。
+
+### Layerwise 模式
+
+```yaml
+hla_asu_compact: true
+use_layerwise: true
+hybrid_linear_attention_layerwise: true
+```
+
+仍只创建 Attention/KDA 两个 Store，每个 Store 一个 nsid；PP/PCP/DCP 仍不支持。
+MLA 与同一模型层的 indexer 组合成一个条目，KDA 一层一个条目。
+模型层编号取自 worker 实际的 `layer_name_to_id`，不按统一页面 slot 猜测。
+各 Attention 条目的分段格式必须相同；异构条目需要额外 namespace，本版会明确报错。
+Attention valuesize 改为一层 MLA 页与 indexer 页之和；KDA valuesize 不变。
+按先前 TP8 日志的 12 对 MLA/indexer，预计 Attention 从 8,183,808 改为 681,984 字节，
+KDA 仍为 573,440 字节；以本次启动 `store.create.begin` 打印为准。
+Attention namespace 必须匹配新的 valuesize，不能继续使用 direct 的大条目 namespace。
+
+Layerwise 使用独立的 `UCM_ASU_LAYERWISE_V1` key 域和握手格式；不读取 direct 模式的旧条目。
+Fake 文件在 `asu_fake_backend_path/layerwise-v1/attention` 和 `state` 下，与 direct 分开。
+物理寻址仍来自原生布局的真实 anchors/stride，不发送补齐空列或 Posix shard commit。
+
+加载复用原生 HLA 的深度 2 逐层预取与 wait hook，MLA/indexer 共用一项任务；
+同一条目只提交和等待一次。保存由 MLA 完成后的 checkpoint hook 下发其窗口的
+KDA 与 Attention 条目，indexer 的提前 hook 不提交该组合条目。
+`wait_for_save` 补齐未触发 hook 的尾部并等待全部保存任务，再报告保存结果、释放事件。
+缺少任一 Attention 层条目，该 block 不构成连续前缀；缺少任一 KDA 层条目，
+对应状态 checkpoint 不可恢复。
+
+日志在原有 `[HLA_ASU]` 基础上增加 `layer.units`、`layer.load`、`layer.wait.begin/done`、
+`layer.checkpoint` 和 `layer.dump`。
+启动应能看到每组的全部 unit 映射、逐层 valuesize、checkpoint windows，以及两端一致的
+`layout.ready`/`handshake.done`；请求中应能关联 unit 提交与对应的 `io.complete`。
+验证仍使用固定采样参数依次运行冷请求、HBM 热请求、reset HBM 后外部恢复，比较输出。
+Layerwise 的 checkpoint 保存时机与 direct 不同，不要求命中 block 数一定相同。
 
 ASU 传输段要求 512 字节对齐，因此实现拒绝无法无损紧凑保存的非对齐分量，
 不通过扩大传输长度读取张量边界之外的数据。HBM 寻址继续使用真实 block stride。
@@ -81,7 +117,8 @@ CPU 单测：
 
 ```bash
 python -m pytest --confcutdir=test/suites/Unit \
-  test/suites/Unit/test_hla_asu_compact.py -q
+  test/suites/Unit/test_hla_asu_compact.py \
+  test/suites/Unit/test_hla_asu_layerwise.py -q
 ```
 
 设备上需使用相同请求串行执行冷请求、HBM 热请求、reset HBM 后的外部恢复请求，

@@ -10,6 +10,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
 from ucm.integration.vllm.hla_asu_layout import (
     CompactGroup,
+    CompactLayerLayout,
     CompactLayout,
     CompactStoreRouter,
 )
@@ -46,11 +47,7 @@ class _QueryView:
         self.last_missing = []
         result, offset = [], 0
         for gid, group in zip(gids, expanded):
-            labels = (
-                self.layout.groups[gid].names
-                if self.layout.groups[gid].kind == "state"
-                else ("attention",)
-            )
+            labels = self.layout.labels(gid)
             self.last_missing.extend(
                 (gid, label, key.hex())
                 for label, key, hit in zip(
@@ -69,6 +66,7 @@ class _QueryView:
 
 class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
     _requires_worker_handshake = True
+    _asu_layerwise = False
 
     @staticmethod
     def _consistency_manager_enabled(launch_config, is_mla):
@@ -92,7 +90,11 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
         if model_type not in ("glm5_next", "glm5_next_text"):
             raise ValueError("hla_asu_compact supports only GLM-5.3-Flash.")
-        if self.launch_config.get("use_layerwise", True):
+        if (
+            self.launch_config.get("use_layerwise", True)
+            and self.launch_config.get("hybrid_linear_attention_layerwise", True)
+            and not self._asu_layerwise
+        ):
             raise ValueError("hla_asu_compact requires use_layerwise: false.")
         if len(self.connector_configs) != 1:
             raise ValueError("hla_asu_compact requires exactly one connector config.")
@@ -117,6 +119,8 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
         if role == KVConnectorRole.SCHEDULER:
             logger.info("[HLA_ASU] handshake.wait %s", self._trace_context)
             return
+        if self._asu_layerwise:
+            return  # Layer units are derived from the worker's physical layer map.
         self.compact_layout = self._make_compact_layout(kv_cache_config)
         self._log_compact_layout()
 
@@ -137,6 +141,7 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
         return {
             "hla_asu_compact": {
                 "format": layout.format_id.hex(),
+                "units": layout.units if self._asu_layerwise else None,
                 "groups": {
                     gid: (group.kind, group.names, group.sizes)
                     for gid, group in layout.groups.items()
@@ -153,11 +158,14 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
             if self.compact_layout.format_id.hex() != payload["format"]:
                 raise ValueError("Compact ASU worker wire format changed after setup.")
             return
-        self.compact_layout = CompactLayout(
-            {
-                gid: CompactGroup(kind, names, sizes)
-                for gid, (kind, names, sizes) in payload["groups"].items()
-            }
+        groups = {
+            gid: CompactGroup(kind, names, sizes)
+            for gid, (kind, names, sizes) in payload["groups"].items()
+        }
+        self.compact_layout = (
+            CompactLayerLayout(groups, payload["units"])
+            if self._asu_layerwise
+            else CompactLayout(groups)
         )
         self.compact_layout.format_id = bytes.fromhex(payload["format"])
         self._log_compact_layout()
@@ -242,12 +250,17 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
             nsids = config["kv_ns_ids"]
             config["kv_ns_ids"] = [nsids[index]]
             config["unique_id"] = f"{self.unique_id}_hla_asu_{kind}_v1"
+            mode = "layerwise-v1" if self._asu_layerwise else "hla-compact-v1"
+            if self._asu_layerwise:
+                config["unique_id"] += "_layerwise"
             config["asu_client_id"] = (
                 f"{config.get('asu_client_id', 'ucm-asu-store')}_{kind}_v1"
             )
+            if self._asu_layerwise:
+                config["asu_client_id"] += "_layerwise"
             if config.get("asu_fake_backend_path"):
                 config["asu_fake_backend_path"] = str(
-                    Path(config["asu_fake_backend_path"]) / "hla-compact-v1" / kind
+                    Path(config["asu_fake_backend_path"]) / mode / kind
                 )
             config["device_id"] = (
                 self.device_id if self._role == KVConnectorRole.WORKER else -1

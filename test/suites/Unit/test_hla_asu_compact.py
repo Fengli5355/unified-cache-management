@@ -323,6 +323,7 @@ def connector_class():
         UniformTypeKVCacheSpecs=Uniform,
         CompactGroup=module.CompactGroup,
         CompactLayout=module.CompactLayout,
+        CompactLayerLayout=module.CompactLayerLayout,
         CompactStoreRouter=module.CompactStoreRouter,
         UCMHybridLinearAttentionConnector=Parent,
         participates_in_prefix_caching=lambda spec: getattr(
