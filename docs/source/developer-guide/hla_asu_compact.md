@@ -27,6 +27,12 @@ kv_ns_ids: [101, 102]  # 示例：Attention namespace、KDA namespace
 Store 实际只收到一个 nsid。配置使用 inline 参数，不支持 `asu_config_path`。
 启用后强制打开 rank consistency，避免本地已知的失败保存被继续复用。
 
+Scheduler 等待 worker 握手后再创建 Store，持久化格式和 valuesize 以 worker 报告为准。
+Ascend 的 scheduler cache spec 与 worker 实际 Attention spec 可能不同，不能分别生成
+wire 格式。即使 PP=1 也进行握手；各 worker 必须报告一致的格式。启动日志应先出现
+`handshake.wait`，随后是 scheduler 的 `layout.ready`、双 Store 创建和 `handshake.done`。
+这时 scheduler 与 worker 的 `format`、valuesize 必须一致。
+
 首版仅支持 GLM-5.3-Flash、一个 Attention 缓存组、align 模式的同构 KDA 层、
 非 layerwise、PP=PCP=DCP=1、直接 ASU pipeline。独立 draft cache group、
 lite/monitor 模式、不同 KDA 状态维度或 dtype、非 512 字节对齐的传输段会报错。

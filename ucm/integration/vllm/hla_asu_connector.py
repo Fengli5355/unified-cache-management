@@ -68,6 +68,8 @@ class _QueryView:
 
 
 class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+    _requires_worker_handshake = True
+
     @staticmethod
     def _consistency_manager_enabled(launch_config, is_mla):
         # A checkpoint is reusable only after all rank-local layer writes succeed.
@@ -110,7 +112,15 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
             raise ValueError(
                 "kv_ns_ids must be [attention_nsid, state_nsid], distinct."
             )
+        # Ascend can rewrite attention specs on workers (e.g. FP8 pages).
+        # The scheduler's pre-rewrite spec is not the persistent wire format.
+        if role == KVConnectorRole.SCHEDULER:
+            logger.info("[HLA_ASU] handshake.wait %s", self._trace_context)
+            return
         self.compact_layout = self._make_compact_layout(kv_cache_config)
+        self._log_compact_layout()
+
+    def _log_compact_layout(self):
         logger.info(
             "[HLA_ASU] layout.ready %s format=%s groups=%s values=%s",
             self._trace_context,
@@ -121,8 +131,43 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
             },
             {kind: sum(sizes) for kind, sizes in self.compact_layout.sizes.items()},
         )
-        if role == KVConnectorRole.SCHEDULER:
-            self.store = self._create_store(None)
+
+    def get_handshake_metadata(self):
+        layout = self.compact_layout
+        return {
+            "hla_asu_compact": {
+                "format": layout.format_id.hex(),
+                "groups": {
+                    gid: (group.kind, group.names, group.sizes)
+                    for gid, group in layout.groups.items()
+                },
+            }
+        }
+
+    def set_xfer_handshake_metadata_pp_aware(self, metadata):
+        payloads = [value["hla_asu_compact"] for value in metadata.values()]
+        if not payloads or any(payload != payloads[0] for payload in payloads):
+            raise ValueError("Compact ASU requires identical worker wire formats.")
+        payload = payloads[0]
+        if self.store is not None:
+            if self.compact_layout.format_id.hex() != payload["format"]:
+                raise ValueError("Compact ASU worker wire format changed after setup.")
+            return
+        self.compact_layout = CompactLayout(
+            {
+                gid: CompactGroup(kind, names, sizes)
+                for gid, (kind, names, sizes) in payload["groups"].items()
+            }
+        )
+        self.compact_layout.format_id = bytes.fromhex(payload["format"])
+        self._log_compact_layout()
+        self.store = self._create_store(None)
+        logger.info(
+            "[HLA_ASU] handshake.done %s workers=%d format=%s",
+            self._trace_context,
+            len(payloads),
+            payload["format"],
+        )
 
     @staticmethod
     def _make_compact_layout(cache_config):

@@ -283,6 +283,7 @@ def connector_class():
         def __init__(self, config, role, caches):
             assert self._defer_scheduler_store
             self._is_pp = False
+            self.store = None
             self._role = role
             self.device_id = 3
             self.tp_rank = 0
@@ -384,12 +385,22 @@ def configs(cls):
     return config, caches
 
 
+def make_scheduler(cls, config, caches):
+    worker = cls(config, "worker", caches)
+    scheduler = cls(config, "scheduler", caches)
+    assert scheduler.store is None
+    scheduler.set_xfer_handshake_metadata_pp_aware(
+        {(0, 0): worker.get_handshake_metadata()}
+    )
+    return scheduler
+
+
 def test_scheduler_creates_two_single_namespace_stores_with_exact_geometry(
     connector_class,
 ):
     cls = connector_class
     config, caches = configs(cls)
-    connector = cls(config, "scheduler", caches)
+    connector = make_scheduler(cls, config, caches)
     attention, state = cls.test_configs
     assert attention["kv_ns_ids"] == [101]
     assert state["kv_ns_ids"] == [102]
@@ -415,7 +426,7 @@ def test_worker_registration_configuration_and_key_format_match_scheduler(
 ):
     cls = connector_class
     config, caches = configs(cls)
-    scheduler = cls(config, "scheduler", caches)
+    scheduler = make_scheduler(cls, config, caches)
     worker = cls(config, "worker", caches)
     assert (
         len(cls.test_configs) == 2
@@ -436,6 +447,82 @@ def test_worker_registration_configuration_and_key_format_match_scheduler(
         assert scheduler.compact_layout.keys(b"key", gid) == worker.compact_layout.keys(
             b"key", gid
         )
+
+
+def test_handshake_uses_worker_format_when_scheduler_attention_specs_differ(
+    connector_class,
+):
+    cls = connector_class
+    config, caches = configs(cls)
+    worker = cls(config, "worker", caches)
+    scheduler_caches = copy.deepcopy(caches)
+    scheduler_caches.kv_cache_groups[0].kv_cache_spec.kv_cache_specs[
+        "mla"
+    ].page_size_bytes = 8192
+    scheduler = cls(config, "scheduler", scheduler_caches)
+    assert scheduler.store is None and not cls.test_configs
+    metadata = {(0, rank): worker.get_handshake_metadata() for rank in range(8)}
+    scheduler.set_xfer_handshake_metadata_pp_aware(metadata)
+    assert scheduler.compact_layout.sizes == worker.compact_layout.sizes
+    assert cls.test_configs[0]["block_size"] == 1536
+    for gid in worker.compact_layout.groups:
+        key = b"checkpoint"
+        wire_keys = worker.compact_layout.keys(key, gid)
+        store = scheduler._compact_stores[worker.compact_layout.groups[gid].kind]
+        store.values.update(dict.fromkeys(wire_keys, True))
+        assert query_view()(scheduler.compact_layout, store, [gid]).lookup([key]) == [
+            True
+        ]
+    scheduler.set_xfer_handshake_metadata_pp_aware(metadata)
+    assert len(cls.test_configs) == 2
+
+
+def test_handshake_rejects_inconsistent_worker_formats(connector_class):
+    cls = connector_class
+    config, caches = configs(cls)
+    worker = cls(config, "worker", caches)
+    scheduler = cls(config, "scheduler", caches)
+    first = worker.get_handshake_metadata()
+    second = copy.deepcopy(first)
+    second["hla_asu_compact"]["format"] = "00" * 32
+    with pytest.raises(ValueError, match="identical worker wire formats"):
+        scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): first, (0, 1): second})
+    assert not cls.test_configs
+
+
+def test_outer_connector_forwards_compact_handshake_without_pp():
+    tree = ast.parse((DIRECTORY / "ucm_connector.py").read_text())
+    outer = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UCMConnector"
+    )
+    methods = [
+        node
+        for node in outer.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name
+        in ("get_handshake_metadata", "set_xfer_handshake_metadata_pp_aware")
+    ]
+    for method in methods:
+        method.decorator_list = []
+    namespace = {"Optional": __import__("typing").Optional}
+    exec(
+        compile(ast.Module(body=methods, type_ignores=[]), "outer_connector", "exec"),
+        namespace,
+    )
+    received = []
+    outer_self = NS(
+        connector=NS(
+            _is_pp=False,
+            _requires_worker_handshake=True,
+            get_handshake_metadata=lambda: {"wire": "worker"},
+            set_xfer_handshake_metadata_pp_aware=received.append,
+        )
+    )
+    assert namespace["get_handshake_metadata"](outer_self) == {"wire": "worker"}
+    namespace["set_xfer_handshake_metadata_pp_aware"](outer_self, {(0, 0): "geometry"})
+    assert received == [{(0, 0): "geometry"}]
 
 
 @pytest.mark.parametrize(
@@ -469,7 +556,7 @@ def test_unsupported_configurations_fail_explicitly(connector_class, bad):
             shapes=((32, 16),), dtypes=(NS(itemsize=2),), mamba_cache_mode="align"
         )
     with pytest.raises(ValueError):
-        cls(config, "scheduler", caches)
+        cls(config, "worker", caches)
 
 
 def test_parent_load_and_dump_plans_bind_explicit_routes(connector_class):
@@ -548,7 +635,7 @@ def test_compact_byte_roundtrip_restores_all_layers_into_different_physical_bloc
 def test_scheduler_lookup_uses_both_stores_and_checks_every_layer(connector_class):
     cls = connector_class
     config, caches = configs(cls)
-    connector = cls(config, "scheduler", caches)
+    connector = make_scheduler(cls, config, caches)
     g = connector.compact_layout
     for key, gid in [(b"a", 0), (b"s", 1), (b"t", 2)]:
         kind = g.groups[gid].kind

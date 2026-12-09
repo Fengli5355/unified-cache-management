@@ -4603,13 +4603,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     @_record_connector_interface_duration
     def get_handshake_metadata(self) -> Optional[dict]:
-        if getattr(self.connector, "_is_pp", False):
+        if getattr(self.connector, "_is_pp", False) or getattr(
+            self.connector, "_requires_worker_handshake", False
+        ):
             return self.connector.get_handshake_metadata()
         return None
 
     @_record_connector_interface_duration
     def set_xfer_handshake_metadata_pp_aware(self, metadata: dict) -> None:
-        if getattr(self.connector, "_is_pp", False):
+        if getattr(self.connector, "_is_pp", False) or getattr(
+            self.connector, "_requires_worker_handshake", False
+        ):
             return self.connector.set_xfer_handshake_metadata_pp_aware(metadata)
         logger.info(
             "UCMConnector ignores PP-disaggregated handshake metadata: %s",
