@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import copy
 import glob
 import math
@@ -4110,6 +4112,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self._setup_ucm_metrics(vllm_config, role)
         logger.info(f"self.launch_config: {self.launch_config}")
 
+        if self.launch_config.get("hla_asu_compact", False) and self.launch_config.get(
+            "use_lite", False
+        ):
+            raise ValueError("hla_asu_compact cannot be combined with lite mode.")
+
         use_lite = (
             self.launch_config.get("use_lite", False)
             if self.launch_config is not None
@@ -4144,6 +4151,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             else False
         )
         if use_inference_duration_monitor:
+            if self.launch_config.get("hla_asu_compact", False):
+                raise ValueError(
+                    "hla_asu_compact cannot be combined with monitor mode."
+                )
             from ucm.integration.vllm.inference_duration_monitor_connector import (
                 UCMInferenceDurationMonitorConnector,
             )
@@ -4212,7 +4223,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 logger.warning(layerwise_fallback_log)
                 use_hybrid_linear_attention_layerwise = False
 
-        if is_fawa:
+        if self.launch_config.get("hla_asu_compact", False):
+            if not use_hybrid_linear_attention or is_fawa or use_ratio_rate:
+                raise ValueError("hla_asu_compact requires a real HLA connector.")
+            from ucm.integration.vllm.hla_asu_connector import (
+                UCMAsuHybridLinearAttentionConnector,
+            )
+
+            self.connector = UCMAsuHybridLinearAttentionConnector(
+                vllm_config, role, kv_cache_config
+            )
+        elif is_fawa:
             self.connector = UCMFAWAConnector(vllm_config, role, kv_cache_config)
         elif use_ratio_rate:
             self.connector = UCMMockConnector(vllm_config, role, kv_cache_config)
@@ -4582,13 +4603,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     @_record_connector_interface_duration
     def get_handshake_metadata(self) -> Optional[dict]:
-        if getattr(self.connector, "_is_pp", False):
+        if getattr(self.connector, "_is_pp", False) or getattr(
+            self.connector, "_requires_worker_handshake", False
+        ):
             return self.connector.get_handshake_metadata()
         return None
 
     @_record_connector_interface_duration
     def set_xfer_handshake_metadata_pp_aware(self, metadata: dict) -> None:
-        if getattr(self.connector, "_is_pp", False):
+        if getattr(self.connector, "_is_pp", False) or getattr(
+            self.connector, "_requires_worker_handshake", False
+        ):
             return self.connector.set_xfer_handshake_metadata_pp_aware(metadata)
         logger.info(
             "UCMConnector ignores PP-disaggregated handshake metadata: %s",
