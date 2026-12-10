@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import copy
 import math
 import os
@@ -2145,7 +2147,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         super().__init__(
             vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config
         )
-        if self._is_pp:
+        if self._is_pp and not getattr(self, "_asu_pp_supported", False):
             store_config = self.connector_configs[0]["ucm_connector_config"]
             pipeline = store_config.get("store_pipeline")
             backends = store_config.get("storage_backends")

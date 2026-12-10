@@ -299,7 +299,6 @@ def test_layerwise_scheduler_adopts_worker_units_and_store_geometry(layerwise_cl
 @pytest.mark.parametrize(
     "field",
     [
-        "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ],
@@ -310,7 +309,7 @@ def test_layerwise_still_rejects_parallel_context_and_pipeline_modes(
     config, caches = configs(layerwise_class.base)
     config.launch["use_layerwise"] = True
     setattr(config.parallel_config, field, 2)
-    with pytest.raises(ValueError, match="PP, PCP or DCP"):
+    with pytest.raises(ValueError, match="PCP or DCP"):
         layerwise_class(config, "worker", caches)
 
 

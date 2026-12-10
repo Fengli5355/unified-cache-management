@@ -23,16 +23,19 @@ class CompactGroup:
 class CompactLayout:
     key_domain = b"UCM_ASU_COMPACT_V1"
 
-    def __init__(self, groups, signature=()):
+    def __init__(self, groups, signature=(), *, allow_partial=False):
         self.groups = groups
         attention = [g for g in groups.values() if g.kind == "attention"]
         states = [g for g in groups.values() if g.kind == "state"]
-        if len(attention) != 1 or not states:
+        if len(attention) > 1 or (not allow_partial and (not attention or not states)):
             raise ValueError("Compact ASU requires one attention group and KDA groups.")
-        self.sizes = {
-            "attention": tuple(s for layer in attention[0].sizes for s in layer),
-            "state": states[0].sizes[0],
-        }
+        self.sizes = {}
+        if attention:
+            self.sizes["attention"] = tuple(
+                s for layer in attention[0].sizes for s in layer
+            )
+        if states:
+            self.sizes["state"] = states[0].sizes[0]
         for sizes in self.sizes.values():
             if not sizes or any(s <= 0 or s % 512 for s in sizes):
                 raise ValueError(
@@ -117,7 +120,7 @@ class CompactLayerLayout(CompactLayout):
     key_domain = b"UCM_ASU_LAYERWISE_V1"
 
     def __init__(self, groups, units, signature=()):
-        super().__init__(groups, signature)
+        super().__init__(groups, signature, allow_partial=True)
         self.units = units
         for gid, group in groups.items():
             by_name = dict(zip(group.names, group.sizes))

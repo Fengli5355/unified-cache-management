@@ -35,7 +35,7 @@ wire 格式。即使 PP=1 也进行握手；各 worker 必须报告一致的格�
 这时 scheduler 与 worker 的 `format`、valuesize 必须一致。
 
 支持 GLM-5.3-Flash、一个 Attention 缓存组、align 模式的同构 KDA 层、
-direct 或 Ascend layerwise、PP=PCP=DCP=1、直接 ASU pipeline。独立 draft cache group、
+direct 或 Ascend layerwise、PCP=DCP=1、直接 ASU pipeline。独立 draft cache group、
 lite/monitor 模式、不同 KDA 状态维度或 dtype、非 512 字节对齐的传输段会报错。
 嵌入式 MTP 仅在其缓存仍满足上述结构时可用，需单独做设备验证。
 
@@ -62,7 +62,7 @@ use_layerwise: true
 hybrid_linear_attention_layerwise: true
 ```
 
-仍只创建 Attention/KDA 两个 Store，每个 Store 一个 nsid；PP/PCP/DCP 仍不支持。
+每个 worker 最多创建 Attention/KDA 两个 Store，每个 Store 一个 nsid；PCP/DCP 仍不支持。
 MLA 与同一模型层的 indexer 组合成一个条目，KDA 一层一个条目。
 模型层编号取自 worker 实际的 `layer_name_to_id`，不按统一页面 slot 猜测。
 各 Attention 条目的分段格式必须相同；异构条目需要额外 namespace，本版会明确报错。
@@ -88,6 +88,42 @@ KDA 与 Attention 条目，indexer 的提前 hook 不提交该组合条目。
 `layout.ready`/`handshake.done`；请求中应能关联 unit 提交与对应的 `io.complete`。
 验证仍使用固定采样参数依次运行冷请求、HBM 热请求、reset HBM 后外部恢复，比较输出。
 Layerwise 的 checkpoint 保存时机与 direct 不同，不要求命中 block 数一定相同。
+
+### PP 模式（br_HlaPP）
+
+通过 vLLM 的 `--pipeline-parallel-size` 开启，例如 8 卡配置 TP4、PP2：
+
+```bash
+--tensor-parallel-size 4 --pipeline-parallel-size 2
+```
+
+Worker 只注册并保存本 stage 的层；scheduler 接收每个 stage 的实际 wire 格式，
+每个 stage 创建独立查询 Store。TP 内必须格式一致，stage 之间可以具有不同的层数、
+不同组组成，以及仅包含 Attention 或仅包含 KDA 的 stage。
+默认各 stage 复用 `kv_ns_ids` 中两个 namespace，握手会检查所有写入同一个 nsid 的
+条目具有相同 valuesize；layerwise 通常满足这个条件。Direct 模式不均匀分层可能
+导致 Attention valuesize 不同，此时在 `ucm_connector_config` 内设置：
+
+```yaml
+kv_ns_ids: [101, 102]
+asu_pp_ns_ids:
+  - [101, 102]  # PP0 的 Attention/KDA
+  - [201, 202]  # PP1 的 Attention/KDA
+```
+
+每对按 Attention、KDA 排列；允许重复使用 valuesize 相同的 nsid。真实 ASU 必须按
+各 stage 的实际值预建 namespace。PP 为 Store/client ID 增加 stage 后缀；fake 文件
+路径增加 `pp0`、`pp1` 等目录，scheduler 与对应 worker 使用相同路径。
+继承原 HLA 的 PP 分区 key 和 TP 私有状态 key 隔离，不通过解析 hash 反推 stage。
+
+Scheduler 取所有 Attention 所有者的连续前缀交集，再从右向左寻找所有 state 所有者
+共同完整的 LCM 边界。某个 stage 缺失 Attention 或 KDA 条目均不能单独接受该边界。
+`handshake.stage` 打印各 stage 的格式、组和 valuesize；`lookup.pp.stage` 打印
+每个 stage 查询统计，最后 `lookup.done` 是整个 PP pipeline 的可恢复 token 数。
+PP 下不要求所有 stage 的 format 相同，只要求 scheduler 与对应 stage worker 一致。
+
+CPU 测试验证了 stage 交集、共同状态边界、缺失条目回退、单类 stage、固定 namespace
+valuesize、重复握手及 PP/TP key 路由。真实 PP NPU 推理与外部恢复尚未验证。
 
 ASU 传输段要求 512 字节对齐，因此实现拒绝无法无损紧凑保存的非对齐分量，
 不通过扩大传输长度读取张量边界之外的数据。HBM 寻址继续使用真实 block stride。

@@ -41,7 +41,11 @@ class UCMAsuHybridLinearAttentionLayerWiseConnector(
         finally:
             self.launch_config = original
             self.use_layerwise = True
-        geometry = self._make_compact_layout(self._kv_cache_config)
+        geometry = (
+            self._make_compact_layout(self._kv_cache_config, self.kv_caches)
+            if self._is_pp
+            else self._make_compact_layout(self._kv_cache_config)
+        )
         units = {}
         for gid, group in geometry.groups.items():
             by_layer = {}
@@ -73,10 +77,12 @@ class UCMAsuHybridLinearAttentionLayerWiseConnector(
                 group_units,
             )
         self._log_compact_layout()
-        self.block_data_size = sum(self.compact_layout.sizes["attention"])
+        self.block_data_size = max(
+            sum(sizes) for sizes in self.compact_layout.sizes.values()
+        )
         self._create_store_bound(
             layout,
-            list(self.compact_layout.sizes["attention"]),
+            list(next(iter(self.compact_layout.sizes.values()))),
             self.block_data_size,
             self.block_data_size,
             worker_cores,

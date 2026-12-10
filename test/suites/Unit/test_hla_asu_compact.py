@@ -282,7 +282,9 @@ def connector_class():
     class Parent:
         def __init__(self, config, role, caches):
             assert self._defer_scheduler_store
-            self._is_pp = False
+            self.pp_size = config.parallel_config.pipeline_parallel_size
+            self.pp_rank = getattr(config, "test_pp_rank", 0)
+            self._is_pp = self.pp_size > 1
             self.store = None
             self._role = role
             self.device_id = 3
@@ -291,6 +293,14 @@ def connector_class():
             self.blocks_per_chunk = 1
             self.launch_config = config.launch
             self.connector_configs = config.launch["ucm_connectors"]
+            self._kv_cache_config = caches
+            self.request_hasher = None
+            self._seed = b"seed"
+            self._stage_id_cache = {}
+            self._bind_request_block_hasher = lambda: None
+
+        def get_handshake_metadata(self):
+            return {"groups": {gid: "" for gid in self.compact_layout.groups}}
 
         def _prepare_load_plan(self, metadata):
             pass
@@ -528,7 +538,7 @@ def test_outer_connector_forwards_compact_handshake_without_pp():
 
 @pytest.mark.parametrize(
     "bad",
-    ["layerwise", "same_ns", "pp", "pcp", "dcp", "pipeline", "model", "state_shape"],
+    ["layerwise", "same_ns", "pcp", "dcp", "pipeline", "model", "state_shape"],
 )
 def test_unsupported_configurations_fail_explicitly(connector_class, bad):
     cls = connector_class
