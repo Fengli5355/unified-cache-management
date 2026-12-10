@@ -4211,7 +4211,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             and use_layerwise
             and self.launch_config.get("hybrid_linear_attention_layerwise", True)
         )
-        if use_hybrid_linear_attention and uses_packed_hla_layout(kv_cache_config):
+        if (
+            use_hybrid_linear_attention
+            and uses_packed_hla_layout(kv_cache_config)
+            and not self.launch_config.get("hla_asu_compact", False)
+        ):
             if use_hybrid_linear_attention_layerwise:
                 logger.warning("Packed block-first HLA uses whole-block transfers.")
                 use_hybrid_linear_attention_layerwise = False
@@ -4229,10 +4233,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             from ucm.integration.vllm.hla_asu_connector import (
                 UCMAsuHybridLinearAttentionConnector,
             )
-
-            self.connector = UCMAsuHybridLinearAttentionConnector(
-                vllm_config, role, kv_cache_config
+            from ucm.integration.vllm.hla_asu_layerwise_connector import (
+                UCMAsuHybridLinearAttentionLayerWiseConnector,
             )
+
+            asu_connector = (
+                UCMAsuHybridLinearAttentionLayerWiseConnector
+                if use_hybrid_linear_attention_layerwise
+                else UCMAsuHybridLinearAttentionConnector
+            )
+            self.connector = asu_connector(vllm_config, role, kv_cache_config)
         elif is_fawa:
             self.connector = UCMFAWAConnector(vllm_config, role, kv_cache_config)
         elif use_ratio_rate:

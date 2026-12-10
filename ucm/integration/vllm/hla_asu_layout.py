@@ -21,6 +21,8 @@ class CompactGroup:
 
 
 class CompactLayout:
+    key_domain = b"UCM_ASU_COMPACT_V1"
+
     def __init__(self, groups, signature=()):
         self.groups = groups
         attention = [g for g in groups.values() if g.kind == "attention"]
@@ -44,19 +46,21 @@ class CompactLayout:
         self.segments = {}
 
     def keys(self, key, gid):
-        group = self.groups[gid]
-        labels = group.names if group.kind == "state" else ("attention",)
         return [
             hashlib.sha256(
-                b"UCM_ASU_COMPACT_V1"
+                self.key_domain
                 + self.format_id
                 + key
                 + str(gid).encode()
                 + b":"
                 + label.encode()
             ).digest()[:16]
-            for label in labels
+            for label in self.labels(gid)
         ]
+
+    def labels(self, gid):
+        group = self.groups[gid]
+        return group.names if group.kind == "state" else ("attention",)
 
     def bind_memory(self, kv_caches, physical_layout):
         """Keep physical strides; only the Store's destination offsets are compact."""
@@ -107,6 +111,83 @@ class CompactLayout:
         return rows
 
 
+class CompactLayerLayout(CompactLayout):
+    """One entry per model layer: MLA+indexer together, KDA separately."""
+
+    key_domain = b"UCM_ASU_LAYERWISE_V1"
+
+    def __init__(self, groups, units, signature=()):
+        super().__init__(groups, signature)
+        self.units = units
+        for gid, group in groups.items():
+            by_name = dict(zip(group.names, group.sizes))
+            formats = {
+                tuple(size for name in unit for size in by_name[name])
+                for unit in units[gid]
+            }
+            if len(formats) != 1:
+                raise ValueError(
+                    f"Layerwise ASU requires equal entry formats in group {gid}."
+                )
+            sizes = formats.pop()
+            if group.kind == "state" and sizes != self.sizes["state"]:
+                raise ValueError(
+                    "Each layerwise KDA entry must contain exactly one layer."
+                )
+            self.sizes[group.kind] = sizes
+        self.format_id = hashlib.sha256(
+            self.format_id + json.dumps(sorted(units.items())).encode()
+        ).digest()
+
+    def labels(self, gid):
+        return tuple(json.dumps(unit) for unit in self.units[gid])
+
+    def addresses(self, gid, block):
+        return [
+            [
+                base + block * stride
+                for name in unit
+                for base, stride in self.segments[name]
+            ]
+            for unit in self.units[gid]
+        ]
+
+
+class CompactLayerStoreView:
+    """Keep explicit layer/block routing inside a rank-consistency task."""
+
+    supports_distributed_backend_load = True
+
+    def __init__(self, router, gid, unit, blocks):
+        self.router, self.gid, self.unit, self.blocks = router, gid, unit, blocks
+
+    def _submit(
+        self, operation, keys, indices, addresses, prerequisite_handle=0, **options
+    ):
+        layout = self.router.layout
+        kind = layout.groups[self.gid].kind
+        batch = (
+            [layout.keys(key, self.gid)[self.unit] for key in keys],
+            [layout.addresses(self.gid, block)[self.unit] for block in self.blocks],
+            [(self.gid, block) for block in self.blocks],
+        )
+        return self.router._submit_batches(
+            operation, {kind: batch}, prerequisite_handle, **options
+        )
+
+    def load_data(self, *args, **kwargs):
+        return self._submit("load_data", *args, **kwargs)
+
+    def dump_data(self, *args, **kwargs):
+        return self._submit("dump_data", *args, **kwargs)
+
+    def wait(self, task):
+        return self.router.wait(task)
+
+    def check(self, task):
+        return self.router.check(task)
+
+
 @dataclass
 class CompactTask:
     children: list = field(default_factory=list)
@@ -154,6 +235,21 @@ class CompactStoreRouter:
             out_keys.extend(self.layout.keys(key, gid))
             rows.extend(self.layout.addresses(gid, block))
             sources.append((gid, block))
+        return self._submit_batches(
+            operation,
+            batches,
+            prerequisite_handle,
+            distribute_backend_load=distribute_backend_load,
+        )
+
+    def _submit_batches(
+        self,
+        operation,
+        batches,
+        prerequisite_handle=0,
+        *,
+        distribute_backend_load=False,
+    ):
         self._sequence += 1
         task = CompactTask(trace_id=self._sequence, operation=operation)
         try:
