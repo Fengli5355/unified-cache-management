@@ -8,14 +8,17 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <tuple>
+#include "key_value_generator.h"
 #include "kv_client_runner.h"
 
 namespace kv::bench {
 namespace {
 struct State {
     std::map<TaskId, std::chrono::steady_clock::time_point> started;
-    std::map<TaskId, std::uint64_t> addresses;
+    std::map<TaskId, std::set<std::uintptr_t>> addresses;
     std::set<CacheKey> keys;
+    std::vector<std::vector<CacheKey>> submittedKeys;
     std::size_t peakInflight{0};
     std::uint64_t completionDelayUs{0};
     bool neverCompletes{false};
@@ -46,13 +49,19 @@ public:
         }
         const auto now = std::chrono::steady_clock::now();
         state_->started[id] = now;
-        for (const auto& entry : entries) { state_->keys.insert(entry.key); }
-        if (!entries.empty()) {
+        auto& keys = state_->submittedKeys.emplace_back();
+        std::set<std::uintptr_t> addresses;
+        for (const auto& entry : entries) {
+            keys.push_back(entry.key);
+            state_->keys.insert(entry.key);
+            const auto address = entry.buffer.region.addr;
+            EXPECT_TRUE(addresses.insert(address).second);
+            EXPECT_NE(entry.buffer.handle, kv::kInvalidMRHandle);
             for (const auto& active : state_->addresses) {
-                EXPECT_NE(active.second, entries.front().buffer.region.addr);
+                EXPECT_EQ(active.second.count(address), 0U);
             }
-            state_->addresses[id] = entries.front().buffer.region.addr;
         }
+        state_->addresses.emplace(id, std::move(addresses));
         state_->peakInflight = std::max(state_->peakInflight, state_->started.size());
         return kv::Status::OK();
     }
@@ -79,11 +88,15 @@ public:
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         state_->started.erase(id);
+        const auto entryCount = state_->addresses.at(id).size();
         state_->addresses.erase(id);
         result.status = ++state_->waits == 2 && state_->failWait
                             ? kv::Status::Error(state_->waitError, "wait failed")
                             : kv::Status::OK();
-        result.entryStatus = {result.status};
+        result.entryStatus.assign(entryCount, result.status);
+        if (result.status.code == StatusCode::PARTIAL_FAILED) {
+            result.entryStatus.front() = kv::Status::OK();
+        }
         return result.status;
     }
     kv::Status RegisterRegions(const std::vector<MemoryRegion>& regions,
@@ -223,6 +236,25 @@ TEST(BenchRunnerTest, AsyncCompletesOverlappingRequestsWithIndependentBuffers)
     EXPECT_EQ(state->unregisters, 6);
 
 }
+TEST(BenchRunnerTest, AsyncRegistrationKeysAreIndependentOfPoolSize)
+{
+    auto state = std::make_shared<State>();
+    state->failWait = false;
+    auto config = Config();
+    config.bench.executionMode = "async";
+    config.bench.keyPrefix = "1234567";
+    config.bench.cycleKeyCount = 2;
+    config.bench.ioIntervalUs = 1000;
+    config.asuClientConfig.defaultWaitTimeoutMs = 10;
+    config.memoryMaxBytes = 16384;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok());
+    EXPECT_EQ(result.benchMetrics.concurrency, 11U);
+    EXPECT_EQ(state->submits, 3);
+    EXPECT_EQ(state->keys.size(), 2U);
+    EXPECT_EQ(state->unregisters, 11);
+}
 TEST(BenchRunnerTest, AsyncExpiryReusesSlotsAndContinuesSubmitting)
 {
     auto state = std::make_shared<State>();
@@ -324,6 +356,82 @@ TEST(BenchRunnerTest, CycleRangeIsIndependentOfSingleIoConfiguration)
     for (const auto& key : state->keys) {
         EXPECT_EQ(key.front(), static_cast<std::byte>('b'));
     }
+}
+
+class BenchBatchTest : public testing::TestWithParam<std::tuple<const char*, std::uint64_t>> {};
+
+TEST_P(BenchBatchTest, SubmitsFullBatchesAndCountTailInKeyOrder)
+{
+    const auto [mode, cycleKeyCount] = GetParam();
+    constexpr std::uint64_t batchSize = 64;
+    auto config = Config();
+    config.bench.op = BenchOpType::BATCH_STORE;
+    config.bench.batchSize = batchSize;
+    config.bench.executionMode = mode;
+    config.bench.keyMode = cycleKeyCount == 0 ? "unique" : "cycle";
+    config.bench.cycleKeyCount = cycleKeyCount == 0 ? 1 : cycleKeyCount;
+    config.bench.ioIntervalUs = 2000;
+    config.asuClientConfig.defaultWaitTimeoutMs = 100;
+    config.memoryMaxBytes = 2U * 1024 * 1024;
+
+    const auto shortCount = cycleKeyCount == 0 ? 1 : cycleKeyCount;
+    for (const auto count : {std::uint64_t{145}, shortCount}) {
+        SCOPED_TRACE(count);
+        config.bench.ioCount = count;
+        // Actual keys fit in one digit in these short ranges. Placeholder
+        // registration keys must never require more digits than that.
+        config.bench.keyPrefix = cycleKeyCount == 1 || count == 1 ? "1234567" : "bench";
+        auto state = std::make_shared<State>();
+        state->failWait = false;
+        state->completionDelayUs = 5000;
+        KvClientRunner runner(std::make_unique<Client>(state));
+        CommandResult result;
+
+        ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
+        const auto batchCount = (count + batchSize - 1) / batchSize;
+        EXPECT_EQ(result.benchMetrics.completedOperations, batchCount);
+        EXPECT_EQ(result.benchMetrics.completedEntries, count);
+        EXPECT_EQ(result.benchMetrics.completedBytes, count * config.bench.ioSize);
+        EXPECT_EQ(result.benchMetrics.errorCount, 0U);
+        ASSERT_EQ(state->submittedKeys.size(), batchCount);
+        std::uint64_t index = 0;
+        for (const auto& batch : state->submittedKeys) {
+            ASSERT_EQ(batch.size(), std::min(batchSize, count - index));
+            for (const auto& key : batch) {
+                CacheKey expected{};
+                const auto keyIndex = cycleKeyCount == 0 ? index : index % cycleKeyCount;
+                ASSERT_TRUE(StringToCacheKey(config.bench.keyPrefix + std::to_string(keyIndex),
+                                             "expected", expected).Ok());
+                EXPECT_EQ(key, expected) << "IO index " << index;
+                ++index;
+            }
+        }
+        EXPECT_EQ(index, count);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SyncAndAsync, BenchBatchTest,
+    testing::Combine(testing::Values("sync", "async"),
+                     testing::Values(1ULL, 63ULL, 64ULL, 65ULL, 128ULL, 0ULL)));
+
+TEST(BenchRunnerTest, CountsOnlySuccessfulEntriesInPartiallyFailedBatch)
+{
+    auto config = Config();
+    config.bench.op = BenchOpType::BATCH_STORE;
+    config.bench.batchSize = 2;
+    config.bench.cycleKeyCount = 1;
+    config.bench.ioCount = 5;
+    auto state = std::make_shared<State>();
+    state->waitError = StatusCode::PARTIAL_FAILED;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+
+    EXPECT_FALSE(BenchRunner().Run({}, config, runner, result).Ok());
+    EXPECT_EQ(result.benchMetrics.completedOperations, 2U);
+    EXPECT_EQ(result.benchMetrics.completedEntries, 4U);
+    EXPECT_EQ(result.benchMetrics.completedBytes, 4 * config.bench.ioSize);
+    EXPECT_EQ(result.benchMetrics.errorCount, 1U);
 }
 }  // namespace
 }  // namespace kv::bench

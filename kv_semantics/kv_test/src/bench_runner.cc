@@ -38,8 +38,7 @@ struct BenchBufferSlot {
 struct OperationOutcome {
     Status status;
     double latencyUs{0.0};
-    std::size_t entryCount{0};
-    std::uint64_t bytes{0};
+    std::size_t successfulEntries{0};
     bool isRead{false};
     kv::TaskResult taskResult;
 };
@@ -232,9 +231,8 @@ bool IsBenchReadOperation(BenchOpType op, std::uint64_t operationIndex, const Be
     return operationIndex % ratioTotal < bench.readRatio;
 }
 
-Status PrepareBenchBuffers(BenchBufferSlot& slot, std::uint64_t begin, std::size_t entryCount,
-                           const std::string& keyPrefix, bool useDeviceBuffers,
-                           DeviceAllocationPolicy allocationPolicy, std::int32_t logicalDeviceId)
+void PrepareBenchBuffers(BenchBufferSlot& slot, std::size_t entryCount, bool useDeviceBuffers,
+                         DeviceAllocationPolicy allocationPolicy, std::int32_t logicalDeviceId)
 {
     auto& buffers = slot.buffers;
     buffers.regions.clear();
@@ -258,7 +256,6 @@ Status PrepareBenchBuffers(BenchBufferSlot& slot, std::uint64_t begin, std::size
     }
 
     for (std::size_t index = 0; index < entryCount; ++index) {
-        const auto keyIndex = begin + index;
         const auto region =
             useDeviceBuffers
                 ? MakeDeviceRegion(
@@ -267,13 +264,8 @@ Status PrepareBenchBuffers(BenchBufferSlot& slot, std::uint64_t begin, std::size
                       buffers.ownedBuffers[index].size(), logicalDeviceId)
                 : MakeHostRegion(buffers.ownedBuffers[index]);
         if (!useDeviceBuffers) { buffers.regions.emplace_back(region); }
-        kv::CacheKey key{};
-        auto status =
-            StringToCacheKey(keyPrefix + std::to_string(keyIndex), "bench generated", key);
-        if (!status.Ok()) { return status; }
-        buffers.entries.emplace_back(MakeKvBuffer(key, region));
+        buffers.entries.emplace_back(MakeKvBuffer(kv::CacheKey{}, region));
     }
-    return Status::Success();
 }
 
 Status BindRegisteredBuffers(BufferSet& buffers)
@@ -296,18 +288,15 @@ Status BindRegisteredBuffers(BufferSet& buffers)
 }
 
 Status RegisterBenchBuffers(KvClientRunner& clientRunner, BenchBufferPool& pool,
-                            std::uint64_t entryCountPerOperation, const std::string& keyPrefix,
+                            std::size_t entryCountPerOperation,
                             bool useDeviceBuffers, DeviceAllocationPolicy allocationPolicy,
                             std::int32_t logicalDeviceId)
 {
-    for (std::size_t slotIndex = 0; slotIndex < pool.size(); ++slotIndex) {
-        auto& slot = pool[slotIndex];
-        auto status =
-            PrepareBenchBuffers(slot, slotIndex * entryCountPerOperation,
-                                static_cast<std::size_t>(entryCountPerOperation), keyPrefix,
-                                useDeviceBuffers, allocationPolicy, logicalDeviceId);
-        if (!status.Ok()) { return status; }
-        status = clientRunner.RegisterBuffers(slot.buffers);
+    for (auto& slot : pool) {
+        // Registration uses only regions and handles. Generate keys at submission time.
+        PrepareBenchBuffers(slot, entryCountPerOperation, useDeviceBuffers, allocationPolicy,
+                            logicalDeviceId);
+        auto status = clientRunner.RegisterBuffers(slot.buffers);
         if (!status.Ok()) { return status; }
     }
     return Status::Success();
@@ -328,7 +317,7 @@ Status UnregisterBenchBuffers(KvClientRunner& clientRunner, BenchBufferPool& poo
 
 Status SubmitBenchOperation(BenchOpType requestedOp, const KvTestConfig& config,
                             KvClientRunner& clientRunner, BenchBufferSlot& slot,
-                            std::uint64_t begin, std::size_t entryCount,
+                            std::uint64_t begin, std::uint64_t cycleKeyCount, std::size_t entryCount,
                             std::uint64_t operationIndex, const std::string& keyPrefix,
                             bool useDeviceBuffers, kv::TaskId& taskId)
 {
@@ -338,17 +327,22 @@ Status SubmitBenchOperation(BenchOpType requestedOp, const KvTestConfig& config,
     const auto logicalDeviceId = ResolvePayloadDeviceId(config);
     const auto submitMode =
         entryCount > 1 ? SubmitMode::ALL_ENTRIES_IN_ONE_CALL : SubmitMode::SINGLE_ENTRY_PER_CALL;
-    auto status = PrepareBenchBuffers(slot, begin, entryCount, keyPrefix, useDeviceBuffers,
-                                      allocationPolicy, logicalDeviceId);
-    if (!status.Ok()) { return status; }
+    PrepareBenchBuffers(slot, entryCount, useDeviceBuffers, allocationPolicy, logicalDeviceId);
     auto& buffers = slot.buffers;
+    auto keyIndex = begin;
+    for (auto& entry : buffers.entries) {
+        auto status = StringToCacheKey(keyPrefix + std::to_string(keyIndex), "bench generated",
+                                       entry.key);
+        if (!status.Ok()) { return status; }
+        if (++keyIndex == cycleKeyCount) { keyIndex = 0; }
+    }
 
     if (useDeviceBuffers && !isRead && requestedOp == BenchOpType::MIX) {
         auto status = SyncBenchDeviceBuffers(config, slot, entryCount);
         if (!status.Ok()) { return status; }
     }
 
-    status = BindRegisteredBuffers(buffers);
+    auto status = BindRegisteredBuffers(buffers);
     if (!status.Ok()) { return status; }
 
     return isRead ? clientRunner.RetrieveAsync(buffers, submitMode, taskId)
@@ -372,8 +366,16 @@ OperationOutcome WaitBenchOperation(const KvTestConfig& config, KvClientRunner& 
     outcome.taskResult = std::move(operationResult.taskResult);
     outcome.latencyUs =
         std::chrono::duration<double, std::micro>(operationEnd - operationStart).count();
-    outcome.entryCount = entryCount;
-    outcome.bytes = entryCount * config.bench.ioSize;
+    const auto& entryStatuses = outcome.taskResult.entryStatus;
+    // A timeout may carry an incomplete snapshot with entries still marked OK.
+    if (opStatus.Ok() && entryStatuses.empty()) {
+        outcome.successfulEntries = entryCount;
+    } else if ((opStatus.Ok() || outcome.taskResult.status.code == kv::StatusCode::PARTIAL_FAILED) &&
+               entryStatuses.size() == entryCount) {
+        outcome.successfulEntries = std::count_if(
+            entryStatuses.begin(), entryStatuses.end(),
+            [](const kv::Status& entryStatus) { return entryStatus.ok(); });
+    }
     outcome.isRead = isRead;
     return outcome;
 }
@@ -436,8 +438,9 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         return Status::Error(kExitInvalidArgument, "bench in-flight buffer count exceeds supported range");
     }
     const auto poolEntryCount = entryCountPerOperation * slotCount;
-    const auto keyCount = bench.cycleKeyCount == 0 ? entryCountPerOperation * 16
-                                                   : bench.cycleKeyCount;
+    const bool uniqueKeys = bench.keyMode == "unique";
+    const auto cycleKeyCount = uniqueKeys ? 0
+        : (bench.cycleKeyCount == 0 ? entryCountPerOperation * 16 : bench.cycleKeyCount);
 
     auto status = ValidateBenchBufferConfig(bench, poolEntryCount, config.memoryMaxBytes);
     if (!status.Ok()) { return status; }
@@ -460,8 +463,9 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
                                              static_cast<std::size_t>(entryCountPerOperation));
         if (!status.Ok()) { return status; }
     }
-    status = RegisterBenchBuffers(clientRunner, bufferPool, entryCountPerOperation, keyPrefix,
-                                  useDeviceBuffers, allocationPolicy, logicalDeviceId);
+    status = RegisterBenchBuffers(clientRunner, bufferPool,
+                                  static_cast<std::size_t>(entryCountPerOperation), useDeviceBuffers,
+                                  allocationPolicy, logicalDeviceId);
     if (!status.Ok()) {
         (void)UnregisterBenchBuffers(clientRunner, bufferPool);
         return status;
@@ -470,8 +474,7 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
     using Clock = std::chrono::steady_clock;
     std::vector<double> measuredLatenciesUs;
     std::uint64_t operationIndex = 0;
-    std::uint64_t nextUniqueKey = 0;
-    std::uint64_t nextCycleKey = 0;
+    std::uint64_t nextKey = 0;
     result = CommandResult{};
     result.benchMetrics.op = bench.op;
     result.benchMetrics.valueSize = bench.ioSize;
@@ -536,27 +539,26 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         };
 
         auto recordOutcome = [&](const OperationOutcome& outcome) {
-            if (!outcome.status.Ok()) {
-                if (collectStats) {
-                    ++result.benchMetrics.errorCount;
-                    ++windowErrors;
-                    advanceProgressWindow();
-                }
-                return;
-            }
             if (!collectStats) { return; }
-
-            measuredLatenciesUs.push_back(outcome.latencyUs);
-            ++result.benchMetrics.completedOperations;
-            result.benchMetrics.completedEntries += outcome.entryCount;
-            result.benchMetrics.completedBytes += outcome.bytes;
-            metrics::UpdateStats(outcome.isRead ? KV_METRIC("kv_test_bench_retrieve_bytes_total")
-                                                : KV_METRIC("kv_test_bench_store_bytes_total"),
-                                 static_cast<double>(outcome.bytes));
-            ++windowOperationCount;
-            windowEntryCount += outcome.entryCount;
-            windowBytes += outcome.bytes;
-            windowLatencyUs += outcome.latencyUs;
+            const auto bytes = outcome.successfulEntries * bench.ioSize;
+            result.benchMetrics.completedEntries += outcome.successfulEntries;
+            result.benchMetrics.completedBytes += bytes;
+            windowEntryCount += outcome.successfulEntries;
+            windowBytes += bytes;
+            if (bytes != 0) {
+                metrics::UpdateStats(outcome.isRead ? KV_METRIC("kv_test_bench_retrieve_bytes_total")
+                                                    : KV_METRIC("kv_test_bench_store_bytes_total"),
+                                     static_cast<double>(bytes));
+            }
+            if (!outcome.status.Ok()) {
+                ++result.benchMetrics.errorCount;
+                ++windowErrors;
+            } else {
+                measuredLatenciesUs.push_back(outcome.latencyUs);
+                ++result.benchMetrics.completedOperations;
+                ++windowOperationCount;
+                windowLatencyUs += outcome.latencyUs;
+            }
             advanceProgressWindow();
         };
 
@@ -585,6 +587,7 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
             auto outcome = WaitBenchOperation(config, clientRunner, operation.taskId,
                 operation.startedAt, operation.entryCount, operation.isRead, expired ? 1 : timeoutMs);
             if (expired) {
+                outcome.successfulEntries = 0;
                 outcome.taskResult.status = kv::Status::Error(kv::StatusCode::TIMEOUT,
                                                               "bench request deadline exceeded");
                 outcome.taskResult.entryStatus.assign(operation.entryCount, outcome.taskResult.status);
@@ -613,10 +616,9 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
             if (!shouldContinue()) {
                 if (pending.empty()) { break; }
             } else if (!availableSlots.empty() && Clock::now() >= nextSubmit) {
-                const auto begin = bench.keyMode == "unique" ? nextUniqueKey
-                    : nextCycleKey;
-                const auto available = bench.keyMode == "unique"
-                    ? std::numeric_limits<std::uint64_t>::max() - begin : keyCount - begin;
+                const auto begin = nextKey;
+                const auto available = uniqueKeys
+                    ? std::numeric_limits<std::uint64_t>::max() - begin : entryCountPerOperation;
                 const auto remaining = ioCount == 0 ? entryCountPerOperation : ioCount - scheduledEntryCount;
                 const auto currentEntryCount = static_cast<std::size_t>(
                     std::min({entryCountPerOperation, available, remaining}));
@@ -626,11 +628,14 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
                     stopSubmitting = true;
                     continue;
                 }
-                scheduledEntryCount += currentEntryCount;
-                if (bench.keyMode == "unique") {
-                    nextUniqueKey += currentEntryCount;
+                if (ioCount != 0) { scheduledEntryCount += currentEntryCount; }
+                if (uniqueKeys) {
+                    nextKey += currentEntryCount;
                 } else {
-                    nextCycleKey = (begin + currentEntryCount) % keyCount;
+                    const auto step = currentEntryCount % cycleKeyCount;
+                    const auto untilWrap = cycleKeyCount - begin;
+                    // Add only when the result stays below cycleKeyCount.
+                    nextKey = step < untilWrap ? begin + step : step - untilWrap;
                 }
                 const auto currentOperationIndex = operationIndex++;
                 const bool isRead = IsBenchReadOperation(bench.op, currentOperationIndex, bench);
@@ -639,7 +644,7 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
                 kv::TaskId taskId{kv::kInvalidTaskId};
                 const auto operationStart = Clock::now();
                 const auto submitStatus = SubmitBenchOperation(bench.op, config, clientRunner,
-                    bufferPool[slot], begin, currentEntryCount, currentOperationIndex,
+                    bufferPool[slot], begin, cycleKeyCount, currentEntryCount, currentOperationIndex,
                     keyPrefix, useDeviceBuffers, taskId);
                 // Preserve a minimum interval; never catch up missed slots in a burst.
                 nextSubmit = operationStart + ioInterval;

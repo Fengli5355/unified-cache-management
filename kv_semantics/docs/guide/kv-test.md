@@ -633,9 +633,14 @@ missed intervals are not replayed in a burst.
 
 `bench.key_mode=cycle` (default) cycles over indexes `0` through
 `bench.cycle_key_count - 1`. Zero selects `16 * entries_per_operation`.
-Set `--cycle-key-count 1000` to cycle through exactly 1000 keys. A batch
-is shortened at the cycle boundary, then the next request resumes at index zero.
-The range does not use `kv.count`; `--count` still controls total benchmark IOs.
+Set `--cycle-key-count 1000` to cycle through exactly 1000 keys. Key indexes wrap
+to zero inside a batch, so each request uses the configured batch size unless
+fewer benchmark IOs remain under `--count`. The range is independent of
+`kv.count`.
+When the key range is smaller than the batch size, a request can contain the
+same key more than once. Each entry has its own buffer. Concurrent requests
+can also reuse keys, so do not rely on a particular write winning or on
+reads observing a particular write when they overlap.
 Bench data comes from `bench.key_prefix`, `bench.seed` and `bench.io_size`;
 `kv.*` fields apply to non-bench commands and do not supply bench defaults.
 `bench.key_mode=unique` or `--key-mode unique` assigns monotonically increasing
@@ -648,8 +653,9 @@ locations, which are chosen by the storage backend. Prefix plus decimal index
 must fit the KV key length limit.
 
 Measured runs with errors return failure while retaining successful-operation
-statistics and the final progress window. Warmup results are excluded from
-measured statistics.
+statistics and the final progress window. Entry counts and bytes include
+successful entries reported in partially failed batches. Warmup results are
+excluded from measured statistics.
 
 With `--progress`, bench prints one measured progress line per second instead
 of rewriting a terminal line. The final summary and report output are still
