@@ -6,6 +6,15 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <system_error>
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#else
+#include <mutex>
+#endif
 #include "arg_parser.h"
 #include "consistency_checker.h"
 
@@ -16,6 +25,37 @@ namespace {
 constexpr int kExitInvalidArgument = 1;
 
 constexpr std::uint64_t kDefaultRealtimeFileMaxBytes = 100ULL * 1024ULL * 1024ULL;
+
+#ifdef __linux__
+class ReportIndexLock {
+public:
+    ReportIndexLock(const std::string& directory, std::error_code& error)
+        : fd_(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+    {
+        if (fd_ == -1) {
+            error.assign(errno, std::generic_category());
+            return;
+        }
+
+        int result;
+        do {
+            result = ::flock(fd_, LOCK_EX);
+        } while (result == -1 && errno == EINTR);
+        if (result == -1) { error.assign(errno, std::generic_category()); }
+    }
+
+    ~ReportIndexLock()
+    {
+        if (fd_ != -1) { ::close(fd_); }
+    }
+
+    ReportIndexLock(const ReportIndexLock&) = delete;
+    ReportIndexLock& operator=(const ReportIndexLock&) = delete;
+
+private:
+    const int fd_;
+};
+#endif
 
 const char* kRealtimeCsvHeader =
     "timestamp_sec,op,bandwidth_value,bandwidth_unit,iops_value,iops_unit,avg_latency_value,"
@@ -171,14 +211,24 @@ Status ResultWriter::Open(const OutputConfig& config)
 
     const auto baseDir =
         config.path.empty() ? std::filesystem::path(".") : std::filesystem::path(config.path);
-    const auto runDir = baseDir / ("run-" + FormatLocalTimestamp("%Y%m%d-%H%M%S"));
-
     std::error_code errorCode;
-    std::filesystem::create_directories(runDir, errorCode);
+    std::filesystem::create_directories(baseDir, errorCode);
     if (errorCode) {
         return Status::Error(
             kExitInvalidArgument,
-            "failed to create output directory " + runDir.string() + ": " + errorCode.message());
+            "failed to create output directory " + baseDir.string() + ": " + errorCode.message());
+    }
+
+    const auto runName = "run-" + FormatLocalTimestamp("%Y%m%d-%H%M%S");
+    auto runDir = baseDir / runName;
+    // Only the process that creates a directory can use it for this run.
+    for (std::uint64_t suffix = 1; !std::filesystem::create_directory(runDir, errorCode); ++suffix) {
+        if (errorCode && errorCode != std::errc::file_exists) {
+            return Status::Error(
+                kExitInvalidArgument,
+                "failed to create output directory " + runDir.string() + ": " + errorCode.message());
+        }
+        runDir = baseDir / (runName + "-" + std::to_string(suffix));
     }
 
     outputDir_ = runDir.string();
@@ -489,17 +539,36 @@ Status ResultWriter::WriteReportIndex()
         return Status::Error(kExitInvalidArgument, "ResultWriter base output dir is not set");
     }
 
-    std::vector<std::filesystem::directory_entry> reports;
     std::error_code errorCode;
-    for (const auto& entry : std::filesystem::directory_iterator(baseOutputDir_, errorCode)) {
-        if (errorCode) { break; }
+#ifdef __linux__
+    // Each writer opens the same directory independently before scanning or truncating the index.
+    const ReportIndexLock lock(baseOutputDir_, errorCode);
+    if (errorCode) {
+        return Status::Error(kExitInvalidArgument,
+                             "failed to lock report directory " + baseOutputDir_ + ": " +
+                                 errorCode.message());
+    }
+#else
+    static std::mutex reportIndexMutex;
+    const std::lock_guard<std::mutex> lock(reportIndexMutex);
+#endif
+
+    const std::filesystem::directory_iterator entries(baseOutputDir_, errorCode);
+    if (errorCode) {
+        return Status::Error(kExitInvalidArgument,
+                             "failed to scan report directory " + baseOutputDir_ + ": " +
+                                 errorCode.message());
+    }
+    std::vector<std::string> reports;
+    for (const auto& entry : entries) {
         if (!entry.is_directory()) { continue; }
         const auto reportPath = entry.path() / "report.html";
-        if (std::filesystem::exists(reportPath)) { reports.emplace_back(entry); }
+        if (std::filesystem::exists(reportPath)) {
+            reports.emplace_back(entry.path().filename().string());
+        }
     }
-    std::sort(reports.begin(), reports.end(), [](const auto& left, const auto& right) {
-        return left.path().filename().string() > right.path().filename().string();
-    });
+    std::sort(reports.rbegin(), reports.rend());
+    reports.erase(std::unique(reports.begin(), reports.end()), reports.end());
 
     std::ofstream indexFile{BuildOutputPath(baseOutputDir_, "index.html")};
     if (!indexFile.is_open()) {
@@ -516,12 +585,13 @@ Status ResultWriter::WriteReportIndex()
               << "th{background:#f1f5f9}a{color:#2563eb;text-decoration:none}"
               << "</style></head><body><main><h1>kv-test reports</h1><table>"
               << "<thead><tr><th>Run</th><th>Report</th></tr></thead><tbody>";
-    for (const auto& entry : reports) {
-        const auto runName = entry.path().filename().string();
-        indexFile << "<tr><td>" << HtmlEscape(runName) << "</td><td><a href=\""
-                  << HtmlEscape(runName) << "/report.html\">open report</a></td></tr>";
+    for (const auto& runName : reports) {
+        const auto escapedName = HtmlEscape(runName);
+        indexFile << "<tr><td>" << escapedName << "</td><td><a href=\""
+                  << escapedName << "/report.html\">open report</a></td></tr>";
     }
     indexFile << "</tbody></table></main></body></html>";
+    indexFile.close();
     if (!indexFile.good()) {
         return Status::Error(kExitInvalidArgument, "failed to write report index.html");
     }

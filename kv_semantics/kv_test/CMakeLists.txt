@@ -90,4 +90,15 @@ if(BUILD_UNIT_TESTS)
     )
     target_link_libraries(kv-test-arg-parser.test PRIVATE gtest_main gtest)
     gtest_discover_tests(kv-test-arg-parser.test)
+
+    add_executable(kv-test-result-writer.test
+        src/arg_parser.cc
+        src/consistency_checker.cc
+        src/key_value_generator.cc
+        src/result_writer.cc
+        test/result_writer_test.cc
+    )
+    target_include_directories(kv-test-result-writer.test PRIVATE include ../include ../src/trans)
+    target_link_libraries(kv-test-result-writer.test PRIVATE gtest_main gtest)
+    gtest_discover_tests(kv-test-result-writer.test)
 endif()
