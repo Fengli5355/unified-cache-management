@@ -292,7 +292,12 @@ TEST_F(TransportTaskCompletionTest, ExecutionTimeoutCountsEachSubBatch)
     for (auto& subBatchContext : *ctx->subBatchContexts) {
         subBatchContext.channel = channel;
         subBatchContext.entryStatus.assign(1, Status::OK());
+        ASSERT_TRUE(transport_->taskExecutor_->flagBufferManager_
+                        .Allocate((kCqeDwordCount + 1) * sizeof(std::uint32_t),
+                                  subBatchContext.flagBuffer)
+                        .ok());
     }
+    ctx->InitializeRemainingSubBatchCount();
 
     transport_->taskExecutor_->Poll(ctx);
 

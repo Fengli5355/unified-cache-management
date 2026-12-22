@@ -444,6 +444,7 @@ TEST(TransportTaskMetricsTest, PollDiagnosticsDoNotTreatMissingCidAsAResponse)
     auto& batch = task->subBatchContexts->front();
     batch.cid = 1;
     batch.flagBuffer.local_addr = reinterpret_cast<std::uintptr_t>(emptyResponse.data());
+    task->InitializeRemainingSubBatchCount();
     EXPECT_FALSE(executor.Poll(task));
     EXPECT_NE(task->firstPollAt, std::chrono::steady_clock::time_point{});
     EXPECT_EQ(task->maxPollGapSeconds, 0.0);
@@ -462,7 +463,10 @@ TEST(TransportTaskMetricsTest, CompletionDiagnosticsExcludePartialResponseWait)
         Shutdown();
         auto backend = std::make_shared<RecordingKvMetricsBackend>();
         ASSERT_TRUE(InstallBackend(backend));
+        CachedMetric asuCompletionMetric{"kv_transport_node_task_completion_duration_seconds",
+                                         {{"node_id", "0"}}};
         auto task = std::make_shared<::kv::TransportTask>();
+        task->asuCompletionMetric = &asuCompletionMetric;
         const auto now = std::chrono::steady_clock::now();
         task->submittedAt = now - std::chrono::milliseconds(10);
         task->sendCompletedAt = now - std::chrono::milliseconds(8);
