@@ -1,16 +1,15 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "bench_runner.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <sstream>
-#include <thread>
 #include "buffer_allocator.h"
 #include "key_value_generator.h"
 #include "kv_metrics/metrics.h"
@@ -31,6 +30,136 @@ namespace {
 constexpr int kExitInvalidArgument = 1;
 constexpr int kExitAsuStatusBase = 100;
 constexpr std::uint64_t kSyncMaxInflight = 128;
+constexpr auto kCompletionPollPeriod = std::chrono::nanoseconds(10'000);
+constexpr std::size_t kChecksPerPollPeriod = 16;
+using Clock = std::chrono::steady_clock;
+
+void RelaxProcessor()
+{
+#if defined(__aarch64__)
+    asm volatile("yield");
+#elif defined(__i386__) || defined(__x86_64__)
+    __builtin_ia32_pause();
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+template <typename Duration>
+Clock::time_point DeadlineAfter(Clock::time_point start, std::uint64_t count)
+{
+    const auto room = std::chrono::duration_cast<Duration>(Clock::time_point::max() - start);
+    if (count > static_cast<std::uint64_t>(room.count())) { return Clock::time_point::max(); }
+    return start + Duration(count);
+}
+
+struct PendingOperation {
+    kv::TaskId taskId;
+    Clock::time_point startedAt;
+    Clock::time_point deadline;
+    std::size_t entryCount;
+    bool isRead;
+};
+
+// Pending slots stay in deadline order. The last checked slot also serves as
+// the predecessor when a round-robin check removes a slot other than the head.
+class BenchSlots {
+public:
+    explicit BenchSlots(std::size_t count) : nodes_(count), free_(count), freeCount_(count)
+    {
+        std::iota(free_.begin(), free_.end(), std::size_t{0});
+    }
+
+    bool HasFreeSlot() const { return freeCount_ != 0; }
+    std::size_t FreeSlot() const { return free_[freeHead_]; }
+    std::size_t PendingCount() const { return nodes_.size() - freeCount_; }
+
+    Clock::time_point NextDeadline() const
+    {
+        return head_ == kNone ? Clock::time_point::max() : nodes_[head_].operation.deadline;
+    }
+
+    void AddPending(const PendingOperation& operation)
+    {
+        const auto slot = FreeSlot();
+        PopFreeSlot();
+        nodes_[slot] = {operation, kNone};
+        if (tail_ != kNone) {
+            nodes_[tail_].next = slot;
+        } else {
+            head_ = slot;
+        }
+        tail_ = slot;
+    }
+
+    void RecycleFreeSlot()
+    {
+        const auto slot = FreeSlot();
+        PopFreeSlot();
+        PushFreeSlot(slot);
+    }
+
+    std::size_t PollSlot(bool oldestDue)
+    {
+        // New appends belong to the next round, even if every submit is overdue.
+        if (roundTail_ == kNone) { roundTail_ = tail_; }
+        if (oldestDue || lastChecked_ == kNone) { return head_; }
+        return nodes_[lastChecked_].next;
+    }
+
+    const PendingOperation& Operation(std::size_t slot) const { return nodes_[slot].operation; }
+
+    void FinishPoll(std::size_t slot, bool finished)
+    {
+        if (!finished) {
+            lastChecked_ = slot;
+        } else {
+            const auto next = nodes_[slot].next;
+            if (slot == head_) {
+                head_ = next;
+                if (head_ == kNone) { tail_ = kNone; }
+                if (lastChecked_ == slot) { lastChecked_ = kNone; }
+            } else {
+                nodes_[lastChecked_].next = next;
+                if (tail_ == slot) { tail_ = lastChecked_; }
+            }
+            PushFreeSlot(slot);
+        }
+        if (slot == roundTail_) {
+            roundTail_ = kNone;
+            lastChecked_ = kNone;
+        }
+    }
+
+private:
+    static constexpr auto kNone = std::numeric_limits<std::size_t>::max();
+
+    struct Node {
+        PendingOperation operation;
+        std::size_t next;
+    };
+
+    void PopFreeSlot()
+    {
+        freeHead_ = (freeHead_ + 1) % free_.size();
+        --freeCount_;
+    }
+
+    void PushFreeSlot(std::size_t slot)
+    {
+        free_[(freeHead_ + freeCount_) % free_.size()] = slot;
+        ++freeCount_;
+    }
+
+    std::vector<Node> nodes_;
+    std::vector<std::size_t> free_;
+    std::size_t freeCount_;
+    std::size_t freeHead_{0};
+    std::size_t head_{kNone};
+    std::size_t tail_{kNone};
+    std::size_t lastChecked_{kNone};
+    std::size_t roundTail_{kNone};
+};
 
 struct BenchBufferSlot {
     BufferSet buffers;
@@ -316,18 +445,12 @@ Status UnregisterBenchBuffers(KvClientRunner& clientRunner, BenchBufferPool& poo
     return finalStatus;
 }
 
-Status SubmitBenchOperation(BenchOpType requestedOp, const KvTestConfig& config,
-                            KvClientRunner& clientRunner, BenchBufferSlot& slot,
-                            std::uint64_t begin, std::uint64_t cycleKeyCount, std::size_t entryCount,
-                            std::uint64_t operationIndex, const std::string& keyPrefix,
-                            bool useDeviceBuffers, kv::TaskId& taskId)
+Status PrepareBenchOperation(const KvTestConfig& config, BenchBufferSlot& slot,
+                             std::uint64_t begin, std::uint64_t cycleKeyCount, std::size_t entryCount,
+                             const std::string& keyPrefix, bool useDeviceBuffers, bool isRead)
 {
-    const auto& bench = config.bench;
-    const bool isRead = IsBenchReadOperation(requestedOp, operationIndex, bench);
     const auto allocationPolicy = AllocationPolicyForConfig(config);
     const auto logicalDeviceId = ResolvePayloadDeviceId(config);
-    const auto submitMode =
-        entryCount > 1 ? SubmitMode::ALL_ENTRIES_IN_ONE_CALL : SubmitMode::SINGLE_ENTRY_PER_CALL;
     PrepareBenchBuffers(slot, entryCount, useDeviceBuffers, allocationPolicy, logicalDeviceId);
     auto& buffers = slot.buffers;
     auto keyIndex = begin;
@@ -338,16 +461,12 @@ Status SubmitBenchOperation(BenchOpType requestedOp, const KvTestConfig& config,
         if (++keyIndex == cycleKeyCount) { keyIndex = 0; }
     }
 
-    if (useDeviceBuffers && !isRead && requestedOp == BenchOpType::MIX) {
+    if (useDeviceBuffers && !isRead && config.bench.op == BenchOpType::MIX) {
         auto status = SyncBenchDeviceBuffers(config, slot, entryCount);
         if (!status.Ok()) { return status; }
     }
 
-    auto status = BindRegisteredBuffers(buffers);
-    if (!status.Ok()) { return status; }
-
-    return isRead ? clientRunner.RetrieveAsync(buffers, submitMode, taskId)
-                  : clientRunner.StoreAsync(buffers, submitMode, taskId);
+    return BindRegisteredBuffers(buffers);
 }
 
 OperationOutcome WaitBenchOperation(const KvTestConfig& config, KvClientRunner& clientRunner,
@@ -478,7 +597,6 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         return status;
     }
 
-    using Clock = std::chrono::steady_clock;
     std::vector<double> measuredLatenciesUs;
     std::uint64_t operationIndex = 0;
     std::uint64_t nextKey = 0;
@@ -492,11 +610,16 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
 
     auto runPhase = [&](std::uint64_t durationSec, std::uint64_t ioCount,
                         bool collectStats) -> Status {
+        BenchSlots slots(bufferPool.size());
         Status phaseStatus = Status::Success();
         const auto phaseStart = Clock::now();
-        const auto phaseEnd = phaseStart + std::chrono::seconds(durationSec);
+        const auto phaseEnd = ioCount == 0 ? DeadlineAfter<std::chrono::seconds>(phaseStart, durationSec)
+                                           : Clock::time_point::max();
         auto nextSubmit = phaseStart;
-        const auto ioInterval = std::chrono::microseconds(bench.ioIntervalUs);
+        auto nextPoll = phaseStart;
+        Clock::time_point firstSubmit;
+        Clock::time_point lastSubmit;
+        std::uint64_t submitCount = 0;
         std::uint64_t scheduledEntryCount = 0;
         std::uint64_t windowOperationCount = 0;
         std::uint64_t windowEntryCount = 0;
@@ -570,24 +693,11 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         };
 
         bool stopSubmitting = false;
-        auto shouldContinue = [&]() {
-            if (stopSubmitting) { return false; }
-            return ioCount == 0 ? Clock::now() < phaseEnd : scheduledEntryCount < ioCount;
+        auto shouldContinue = [&](Clock::time_point now) {
+            return !stopSubmitting && now < phaseEnd &&
+                   (ioCount == 0 || scheduledEntryCount < ioCount);
         };
 
-        struct PendingOperation {
-            kv::TaskId taskId;
-            Clock::time_point startedAt;
-            std::size_t entryCount;
-            std::size_t slot;
-            bool isRead;
-        };
-        std::vector<PendingOperation> pending;
-        std::deque<std::size_t> availableSlots;
-        for (std::size_t slot = 0; slot < bufferPool.size(); ++slot) {
-            availableSlots.push_back(slot);
-        }
-        const auto timeout = std::chrono::microseconds(timeoutUs);
         const auto finish = [&](const PendingOperation& operation, bool expired) {
             // Expired requests are consumed once. The Client/Server timeout contract
             // permits immediate slot reuse; never poll an expired task again.
@@ -606,77 +716,124 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
                 result.taskResult = outcome.taskResult;
                 phaseStatus = outcome.status;
             }
-            availableSlots.push_back(operation.slot);
         };
 
-        while (shouldContinue() || !pending.empty()) {
-            for (auto it = pending.begin(); it != pending.end();) {
-                const bool completed = clientRunner.Check(it->taskId);
-                const bool expired = !completed && Clock::now() - it->startedAt >= timeout;
-                if (expired || completed) {
-                    finish(*it, expired);
-                    it = pending.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (!shouldContinue()) {
-                if (pending.empty()) { break; }
-            } else if (!availableSlots.empty() && Clock::now() >= nextSubmit) {
-                const auto begin = nextKey;
+        std::size_t preparedEntries = 0;
+        bool isRead = false;
+        Status prepareStatus;
+        auto now = phaseStart;
+        while (true) {
+            // Prepare one request in the pacing window. Its slot stays at the
+            // front of the free queue even when other tasks complete.
+            if (shouldContinue(now) && nextSubmit < phaseEnd &&
+                slots.HasFreeSlot() && preparedEntries == 0) {
                 const auto available = uniqueKeys
-                    ? std::numeric_limits<std::uint64_t>::max() - begin : entryCountPerOperation;
+                    ? std::numeric_limits<std::uint64_t>::max() - nextKey : entryCountPerOperation;
                 const auto remaining = ioCount == 0 ? entryCountPerOperation : ioCount - scheduledEntryCount;
-                const auto currentEntryCount = static_cast<std::size_t>(
+                preparedEntries = static_cast<std::size_t>(
                     std::min({entryCountPerOperation, available, remaining}));
-                if (currentEntryCount == 0) {
+                if (preparedEntries == 0) {
                     phaseStatus = Status::Error(kExitInvalidArgument, "bench unique key range exhausted");
                     // Drain outstanding requests before releasing registered buffers.
                     stopSubmitting = true;
+                } else {
+                    isRead = IsBenchReadOperation(bench.op, operationIndex, bench);
+                    prepareStatus = PrepareBenchOperation(config, bufferPool[slots.FreeSlot()],
+                        nextKey, cycleKeyCount, preparedEntries, keyPrefix, useDeviceBuffers, isRead);
+                    now = Clock::now();
+                }
+            }
+
+            if (preparedEntries != 0 && now >= nextSubmit && shouldContinue(now)) {
+                kv::TaskId taskId{kv::kInvalidTaskId};
+                const auto submitMode = preparedEntries > 1 ? SubmitMode::ALL_ENTRIES_IN_ONE_CALL
+                                                            : SubmitMode::SINGLE_ENTRY_PER_CALL;
+                const auto& buffers = bufferPool[slots.FreeSlot()].buffers;
+                const auto operationStart = Clock::now();
+                if (operationStart >= phaseEnd) {
+                    now = operationStart;
                     continue;
                 }
-                if (ioCount != 0) { scheduledEntryCount += currentEntryCount; }
-                if (uniqueKeys) {
-                    nextKey += currentEntryCount;
-                } else {
-                    const auto step = currentEntryCount % cycleKeyCount;
-                    const auto untilWrap = cycleKeyCount - begin;
-                    // Add only when the result stays below cycleKeyCount.
-                    nextKey = step < untilWrap ? begin + step : step - untilWrap;
+                auto submitStatus = std::move(prepareStatus);
+                if (submitStatus.Ok()) {
+                    submitStatus = isRead ? clientRunner.RetrieveAsync(buffers, submitMode, taskId)
+                                          : clientRunner.StoreAsync(buffers, submitMode, taskId);
+                    if (collectStats) {
+                        if (submitCount++ == 0) { firstSubmit = operationStart; }
+                        lastSubmit = operationStart;
+                    }
                 }
-                const auto currentOperationIndex = operationIndex++;
-                const bool isRead = IsBenchReadOperation(bench.op, currentOperationIndex, bench);
-                const auto slot = availableSlots.front();
-                availableSlots.pop_front();
-                kv::TaskId taskId{kv::kInvalidTaskId};
-                const auto operationStart = Clock::now();
-                const auto submitStatus = SubmitBenchOperation(bench.op, config, clientRunner,
-                    bufferPool[slot], begin, cycleKeyCount, currentEntryCount, currentOperationIndex,
-                    keyPrefix, useDeviceBuffers, taskId);
-                // Preserve a minimum interval; never catch up missed slots in a burst.
-                nextSubmit = operationStart + ioInterval;
+                // Schedule from the actual start, so missed intervals never pile up.
+                nextSubmit = DeadlineAfter<std::chrono::microseconds>(operationStart, bench.ioIntervalUs);
+                ++operationIndex;
+                if (ioCount != 0) { scheduledEntryCount += preparedEntries; }
+                if (uniqueKeys) {
+                    nextKey += preparedEntries;
+                } else {
+                    const auto step = preparedEntries % cycleKeyCount;
+                    const auto untilWrap = cycleKeyCount - nextKey;
+                    // Add only when the result stays below cycleKeyCount.
+                    nextKey = step < untilWrap ? nextKey + step : step - untilWrap;
+                }
                 if (!submitStatus.Ok()) {
                     phaseStatus = submitStatus;
-                    availableSlots.push_back(slot);
+                    slots.RecycleFreeSlot();
                     if (collectStats) {
                         ++result.benchMetrics.errorCount;
                         ++windowErrors;
                         advanceProgressWindow();
                     }
                 } else {
-                    pending.push_back({taskId, operationStart, currentEntryCount, slot, isRead});
+                    slots.AddPending({taskId, operationStart,
+                        DeadlineAfter<std::chrono::microseconds>(operationStart, timeoutUs),
+                        preparedEntries, isRead});
                 }
+                preparedEntries = 0;
+                now = Clock::now();
+                // A due submission goes first. Allow one poll afterward even
+                // if submission itself took longer than the interval.
+            }
+
+            const auto pendingCount = slots.PendingCount();
+            if (pendingCount != 0 && now >= nextPoll) {
+                const auto slot = slots.PollSlot(now >= slots.NextDeadline());
+                const auto& operation = slots.Operation(slot);
+                const bool completed = clientRunner.Check(operation.taskId);
+                const bool expired = !completed && now >= operation.deadline;
+                if (completed || expired) {
+                    finish(operation, expired);
+                }
+                slots.FinishPoll(slot, completed || expired);
+                now = Clock::now();
+                // Leave a gap between checks even if a stalled backend makes
+                // Check or timeout cleanup take longer than the polling period.
+                const auto checks = std::min(pendingCount, kChecksPerPollPeriod);
+                nextPoll = now + kCompletionPollPeriod / static_cast<Clock::rep>(checks);
                 continue;
             }
-            auto wakeAt = pending.empty() ? nextSubmit
-                                          : Clock::now() + std::chrono::microseconds(100);
-            if (shouldContinue() && !availableSlots.empty()) { wakeAt = std::min(wakeAt, nextSubmit); }
-            for (const auto& operation : pending) {
-                wakeAt = std::min(wakeAt, operation.startedAt + timeout);
+
+            auto wakeAt = pendingCount == 0 ? Clock::time_point::max() : nextPoll;
+            if (shouldContinue(now)) {
+                wakeAt = std::min(wakeAt, phaseEnd);
+                if (slots.HasFreeSlot() && nextSubmit < phaseEnd) {
+                    // Let the next iteration prepare before entering the spin.
+                    if (preparedEntries == 0) { continue; }
+                    wakeAt = std::min(wakeAt, nextSubmit);
+                }
+            } else if (pendingCount == 0) {
+                break;
             }
-            std::this_thread::sleep_until(wakeAt);
+            while (now < wakeAt) {
+                RelaxProcessor();
+                now = Clock::now();
+            }
         }
 
+        if (submitCount > 1) {
+            result.benchMetrics.avgSubmitIntervalUs =
+                std::chrono::duration<double, std::micro>(lastSubmit - firstSubmit).count() /
+                static_cast<double>(submitCount - 1);
+        }
         if (collectStats && (windowOperationCount != 0 || windowErrors != 0)) {
             emitProgressSample(windowOperationCount);
         }

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <map>
 #include <set>
@@ -25,6 +26,7 @@ struct State {
     std::vector<std::pair<TaskId, int>> waits;
     std::size_t peakInflight{0};
     std::uint64_t completionDelayUs{0};
+    std::uint64_t submissionDelayUs{0};
     bool neverCompletes{false};
     int submits{0};
     int checks{0};
@@ -66,6 +68,9 @@ public:
         }
         state_->addresses.emplace(id, std::move(addresses));
         state_->peakInflight = std::max(state_->peakInflight, state_->started.size());
+        if (state_->submissionDelayUs != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(state_->submissionDelayUs));
+        }
         return kv::Status::OK();
     }
     kv::Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& id) override
@@ -223,6 +228,87 @@ TEST(BenchRunnerTest, SubmissionFailureFinalizesPartialMetricsAndUnregisters)
     CheckPartialMetrics(result);
     EXPECT_EQ(state->waits.size(), 2U);
     EXPECT_EQ(state->unregisters, 3);
+    EXPECT_GT(result.benchMetrics.avgSubmitIntervalUs, 0.0);
+}
+
+TEST(BenchRunnerTest, PollsBetweenOverdueSubmissionsWithoutScanningTheWindow)
+{
+    auto config = Config();
+    config.bench.ioCount = 8;
+    config.asuClientConfig.defaultWaitTimeoutMs = 1000;
+    auto state = std::make_shared<State>();
+    state->failWait = false;
+    state->submissionDelayUs = 1000;
+    std::map<int, int> checksBySubmit;
+    state->checkCompletion = [&](TaskId id, int submits) {
+        ++checksBySubmit[submits];
+        return id == 2 || submits == 8;
+    };
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
+    ASSERT_EQ(state->waits.size(), 8U);
+    EXPECT_EQ(state->waits.front().first, 2U);
+    EXPECT_LT(state->waits.front().second, 8);
+    for (int submits = 1; submits < 8; ++submits) {
+        EXPECT_LE(checksBySubmit[submits], 1) << "after submission " << submits;
+    }
+}
+
+TEST(BenchRunnerTest, RevisitsOldestTaskDuringContinualOverdueSubmissions)
+{
+    constexpr int requestCount = 8;
+    auto config = Config();
+    config.bench.ioCount = requestCount;
+    config.asuClientConfig.defaultWaitTimeoutMs = 1000;
+    auto state = std::make_shared<State>();
+    state->failWait = false;
+    state->submissionDelayUs = 1000;
+    int firstTaskChecks = 0;
+    state->checkCompletion = [&](TaskId id, int) {
+        return id != 1 || ++firstTaskChecks > 1;
+    };
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
+    ASSERT_EQ(state->waits.size(), requestCount);
+    const auto firstTaskWait = std::find_if(state->waits.begin(), state->waits.end(),
+        [](const auto& wait) { return wait.first == 1; });
+    ASSERT_NE(firstTaskWait, state->waits.end());
+    EXPECT_LE(firstTaskWait->second, requestCount / 2);
+}
+
+TEST(BenchRunnerTest, DurationEndsBeforeAnIntervalTooLargeForTheClock)
+{
+    auto config = Config();
+    config.bench.ioCount = 0;
+    config.bench.durationSec = 1;
+    config.bench.ioIntervalUs = std::numeric_limits<std::chrono::microseconds::rep>::max();
+    config.memoryMaxBytes = 128 * config.bench.ioSize;
+    auto state = std::make_shared<State>();
+    state->failWait = false;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
+    EXPECT_EQ(state->submits, 1);
+    EXPECT_EQ(result.benchMetrics.avgSubmitIntervalUs, 0.0);
+}
+
+TEST(BenchRunnerTest, PreparationErrorsDoNotCountAsSubmissions)
+{
+    auto config = Config();
+    config.bench.keyPrefix = "too-long-for-a-kv-key";
+    auto state = std::make_shared<State>();
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+
+    EXPECT_FALSE(BenchRunner().Run({}, config, runner, result).Ok());
+    EXPECT_EQ(state->submits, 0);
+    EXPECT_EQ(result.benchMetrics.errorCount, config.bench.ioCount);
+    EXPECT_EQ(result.benchMetrics.avgSubmitIntervalUs, 0.0);
 }
 
 TEST(BenchRunnerTest, SyncWaitsAt128AndRefillsFromOutOfOrderCompletion)
@@ -459,6 +545,11 @@ TEST_P(BenchBatchTest, SubmitsFullBatchesAndCountTailInKeyOrder)
         EXPECT_EQ(result.benchMetrics.completedEntries, count);
         EXPECT_EQ(result.benchMetrics.completedBytes, count * config.bench.ioSize);
         EXPECT_EQ(result.benchMetrics.errorCount, 0U);
+        if (batchCount > 1) {
+            EXPECT_GE(result.benchMetrics.avgSubmitIntervalUs, config.bench.ioIntervalUs);
+        } else {
+            EXPECT_EQ(result.benchMetrics.avgSubmitIntervalUs, 0.0);
+        }
         ASSERT_EQ(state->submittedKeys.size(), batchCount);
         std::uint64_t index = 0;
         for (const auto& batch : state->submittedKeys) {

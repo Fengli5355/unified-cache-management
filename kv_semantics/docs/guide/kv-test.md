@@ -628,9 +628,15 @@ Wait (at most 1 ms) before recording TIMEOUT and returning their slots. Under th
 Client/Server timeout contract no remote reads or writes occur after Client
 timeout. There is no extra Check loop after a timeout. Submission/completion
 errors are counted and subsequent requests continue. Pending requests are
-collected before a phase ends or the registered buffers are released. Real
-submission timing depends on OS scheduling, completion collection and API cost;
-missed intervals are not replayed in a burst.
+collected before the next phase or buffer release.
+
+In both modes, the scheduler busy-waits on a monotonic clock with processor
+hints between submissions and completion polls. This improves microsecond
+pacing at the cost of keeping the scheduler thread runnable, which can consume
+most of a logical CPU even during a wait. Due submissions take priority, and
+the scheduler checks other pending requests in rotation at a bounded rate.
+OS scheduling, API cost, and a full in-flight window can still increase the
+actual interval. Each new interval starts at the actual submission time.
 
 `bench.key_mode=cycle` (default) cycles over indexes `0` through
 `bench.cycle_key_count - 1`. Zero selects `16 * entries_per_operation`.
@@ -657,6 +663,17 @@ Measured runs with errors return failure while retaining successful-operation
 statistics and the final progress window. Entry counts and bytes include
 successful entries reported in partially failed batches. Warmup results are
 excluded from measured statistics.
+
+The CLI summary's `submit_interval_avg_us` is the elapsed time from the first
+to the last measured submission start divided by the number of gaps between
+them. Each submission attempt to the client counts once, including a failed
+attempt or a batch of multiple entries. The field is zero for fewer than two
+attempts. `iops`, `batch_iops`, and bandwidth measure completed work over the
+measured run, including its final drain.
+
+Reported latency runs from the start of the client submission call through
+completion collection. It excludes advance key and buffer-slot preparation,
+including device buffer synchronization for writes in `mix`.
 
 With `--progress`, bench prints one measured progress line per second instead
 of rewriting a terminal line. The final summary and report output are still

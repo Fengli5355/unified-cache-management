@@ -380,6 +380,7 @@ void PrintBenchSummary(const CommandOptions& options, const CommandResult& resul
               << "\nbandwidth_mib_s=" << FormatMiBPerSec(metrics.avgBandwidthBytesPerSec)
               << "\niops=" << std::fixed << std::setprecision(2) << metrics.avgIops
               << "\nbatch_iops=" << metrics.avgBatchIops
+              << "\nsubmit_interval_avg_us=" << metrics.avgSubmitIntervalUs
               << "\nlatency_avg_us=" << metrics.latency.avgUs
               << "\nlatency_p99_9_us=" << metrics.latency.p99_9Us
               << "\nerrors=" << metrics.errorCount << '\n';

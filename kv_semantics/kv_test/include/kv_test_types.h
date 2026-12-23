@@ -269,6 +269,7 @@ struct BenchMetrics {
     double avgBandwidthBytesPerSec{0.0};
     double avgIops{0.0};
     double avgBatchIops{0.0};
+    double avgSubmitIntervalUs{0.0};
     BenchLatencyStats latency;
     std::vector<BenchRealtimeSample> realtimeSamples;
 };
