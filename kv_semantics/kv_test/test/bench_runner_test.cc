@@ -3,12 +3,14 @@
 #include "arg_parser.h"
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <map>
 #include <set>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include "key_value_generator.h"
 #include "kv_client_runner.h"
 
@@ -19,11 +21,12 @@ struct State {
     std::map<TaskId, std::set<std::uintptr_t>> addresses;
     std::set<CacheKey> keys;
     std::vector<std::vector<CacheKey>> submittedKeys;
+    std::function<bool(TaskId, int)> checkCompletion;
+    std::vector<std::pair<TaskId, int>> waits;
     std::size_t peakInflight{0};
     std::uint64_t completionDelayUs{0};
     bool neverCompletes{false};
     int submits{0};
-    int waits{0};
     int checks{0};
     int unregisters{0};
     int shutdowns{0};
@@ -80,17 +83,20 @@ public:
     bool Check(TaskId id) override
     {
         ++state_->checks;
+        const auto startedAt = state_->started.at(id);
+        if (state_->checkCompletion) { return state_->checkCompletion(id, state_->submits); }
         return !state_->neverCompletes &&
-            std::chrono::steady_clock::now() - state_->started.at(id) >=
+            std::chrono::steady_clock::now() - startedAt >=
                 std::chrono::microseconds(state_->completionDelayUs);
     }
     kv::Status Wait(TaskId id, std::uint64_t, TaskResult& result) override
     {
+        state_->waits.emplace_back(id, state_->submits);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         state_->started.erase(id);
         const auto entryCount = state_->addresses.at(id).size();
         state_->addresses.erase(id);
-        result.status = ++state_->waits == 2 && state_->failWait
+        result.status = state_->waits.size() == 2 && state_->failWait
                             ? kv::Status::Error(state_->waitError, "wait failed")
                             : kv::Status::OK();
         result.entryStatus.assign(entryCount, result.status);
@@ -112,6 +118,7 @@ public:
     }
     kv::Status UnregisterRegions(const std::vector<MRHandle>&) override
     {
+        EXPECT_TRUE(state_->started.empty());
         ++state_->unregisters;
         return kv::Status::OK();
     }
@@ -156,13 +163,13 @@ TEST(BenchRunnerTest, TimeoutContinuesAndFinalizesMetrics)
     CheckPartialMetrics(result);
     EXPECT_EQ(result.taskResult.status.code, StatusCode::TIMEOUT);
     EXPECT_EQ(state->submits, 3);
-    EXPECT_EQ(state->waits, 3);
-    EXPECT_EQ(state->checks, 0);
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(state->waits.size(), 3U);
+    EXPECT_EQ(state->checks, 3);
+    EXPECT_EQ(state->unregisters, 3);
     EXPECT_EQ(state->shutdowns, 0);
     EXPECT_TRUE(runner.Shutdown().Ok());
 }
-TEST(BenchRunnerTest, CompletionErrorContinuesWithoutPolling)
+TEST(BenchRunnerTest, CompletionErrorContinuesAndFinalizesMetrics)
 {
     auto state = std::make_shared<State>();
     state->waitError = StatusCode::IO_ERROR;
@@ -172,9 +179,8 @@ TEST(BenchRunnerTest, CompletionErrorContinuesWithoutPolling)
     CheckPartialMetrics(result);
     EXPECT_EQ(result.taskResult.status.code, StatusCode::IO_ERROR);
     EXPECT_EQ(state->submits, 3);
-    EXPECT_EQ(state->waits, 3);
-    EXPECT_EQ(state->checks, 0);
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(state->waits.size(), 3U);
+    EXPECT_EQ(state->unregisters, 3);
 }
 TEST(BenchRunnerTest, WarmupFailureContinuesIntoMeasuredPhase)
 {
@@ -182,10 +188,12 @@ TEST(BenchRunnerTest, WarmupFailureContinuesIntoMeasuredPhase)
     KvClientRunner runner(std::make_unique<Client>(state));
     auto config = Config();
     config.bench.warmupSec = 1;
+    config.memoryMaxBytes = 128 * config.bench.ioSize;
     CommandResult result;
     EXPECT_TRUE(BenchRunner().Run({}, config, runner, result).Ok());
     EXPECT_TRUE(result.status.Ok());
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(result.benchMetrics.concurrency, 128U);
+    EXPECT_EQ(state->unregisters, 128);
     EXPECT_EQ(result.benchMetrics.completedOperations, 3U);
     EXPECT_EQ(result.benchMetrics.errorCount, 0U);
     EXPECT_FALSE(result.benchMetrics.realtimeSamples.empty());
@@ -197,7 +205,8 @@ TEST(BenchRunnerTest, SuccessfulRunUnregistersBuffersAndFinalizesStatistics)
     KvClientRunner runner(std::make_unique<Client>(state));
     CommandResult result;
     EXPECT_TRUE(BenchRunner().Run({}, Config(), runner, result).Ok());
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(result.benchMetrics.concurrency, 3U);
+    EXPECT_EQ(state->unregisters, 3);
     EXPECT_EQ(result.benchMetrics.completedOperations, 3U);
     EXPECT_EQ(result.benchMetrics.completedBytes, 1536U);
     EXPECT_GT(result.benchMetrics.avgBandwidthBytesPerSec, 0.0);
@@ -212,8 +221,47 @@ TEST(BenchRunnerTest, SubmissionFailureFinalizesPartialMetricsAndUnregisters)
     CommandResult result;
     EXPECT_FALSE(BenchRunner().Run({}, Config(), runner, result).Ok());
     CheckPartialMetrics(result);
-    EXPECT_EQ(state->waits, 2);
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(state->waits.size(), 2U);
+    EXPECT_EQ(state->unregisters, 3);
+}
+
+TEST(BenchRunnerTest, SyncWaitsAt128AndRefillsFromOutOfOrderCompletion)
+{
+    constexpr int windowSize = 128;
+    constexpr TaskId releasedTask = 64;
+    auto config = Config();
+    config.bench.op = BenchOpType::BATCH_STORE;
+    config.bench.batchSize = 2;
+    config.bench.ioCount = windowSize * config.bench.batchSize + 1;
+    config.bench.concurrency = 4;
+    config.asuClientConfig.defaultWaitTimeoutMs = 1000;
+    config.memoryMaxBytes = windowSize * config.bench.batchSize * config.bench.ioSize;
+
+    auto state = std::make_shared<State>();
+    state->failWait = false;
+    std::set<TaskId> fullWindowChecks;
+    state->checkCompletion = [&](TaskId id, int submits) {
+        if (submits > windowSize) { return true; }
+        if (submits < windowSize) { return false; }
+        // First report every task unfinished at capacity. Then release only task 64
+        // until the runner has reused its slot for request 129.
+        if (fullWindowChecks.size() == windowSize) { return id == releasedTask; }
+        fullWindowChecks.insert(id);
+        return false;
+    };
+
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
+    EXPECT_EQ(fullWindowChecks.size(), windowSize);
+    ASSERT_EQ(state->waits.size(), windowSize + 1);
+    EXPECT_EQ(state->waits.front(), std::make_pair(releasedTask, windowSize));
+    EXPECT_EQ(state->waits[1].second, windowSize + 1);
+    EXPECT_EQ(state->peakInflight, windowSize);
+    EXPECT_EQ(state->unregisters, windowSize);
+    EXPECT_EQ(result.benchMetrics.concurrency, windowSize);
+    EXPECT_EQ(result.benchMetrics.completedOperations, windowSize + 1);
+    EXPECT_EQ(result.benchMetrics.completedEntries, config.bench.ioCount);
 }
 TEST(BenchRunnerTest, AsyncCompletesOverlappingRequestsWithIndependentBuffers)
 {
@@ -231,7 +279,7 @@ TEST(BenchRunnerTest, AsyncCompletesOverlappingRequestsWithIndependentBuffers)
     EXPECT_EQ(result.benchMetrics.concurrency, 6U);
     EXPECT_GT(state->peakInflight, 1U);
     EXPECT_LE(state->peakInflight, 6U);
-    EXPECT_EQ(state->waits, 12);
+    EXPECT_EQ(state->waits.size(), 12U);
     EXPECT_TRUE(state->started.empty());
     EXPECT_EQ(state->unregisters, 6);
 
@@ -271,25 +319,39 @@ TEST(BenchRunnerTest, AsyncExpiryReusesSlotsAndContinuesSubmitting)
     EXPECT_EQ(result.benchMetrics.errorCount, 15U);
     EXPECT_EQ(result.benchMetrics.completedBytes, 0U);
     EXPECT_EQ(state->submits, 15);
-    EXPECT_EQ(state->waits, 15);
+    EXPECT_EQ(state->waits.size(), 15U);
     EXPECT_LE(state->peakInflight, 5U);
     EXPECT_TRUE(state->started.empty());
     EXPECT_EQ(state->unregisters, 5);
 }
-TEST(BenchRunnerTest, UniqueKeysDoNotWrapWhileSyncReusesOneBuffer)
+TEST(BenchRunnerTest, UniqueKeysDoNotWrapInSyncMode)
 {
     auto state = std::make_shared<State>();
     state->failWait = false;
     auto config = Config();
     config.bench.keyMode = "unique";
     config.bench.ioCount = 40;
+    config.memoryMaxBytes = config.bench.ioCount * config.bench.ioSize;
     KvClientRunner runner(std::make_unique<Client>(state));
     CommandResult result;
     EXPECT_TRUE(BenchRunner().Run({}, config, runner, result).Ok());
     EXPECT_EQ(state->keys.size(), 40U);
-    EXPECT_EQ(state->peakInflight, 1U);
-    EXPECT_EQ(state->checks, 0);
-    EXPECT_EQ(state->unregisters, 1);
+    EXPECT_EQ(result.benchMetrics.concurrency, 40U);
+    EXPECT_EQ(state->unregisters, 40);
+}
+
+TEST(BenchRunnerTest, SyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
+{
+    auto state = std::make_shared<State>();
+    auto config = Config();
+    config.bench.ioCount = 129;
+    config.memoryMaxBytes = 127 * config.bench.ioSize;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    const auto status = BenchRunner().Run({}, config, runner, result);
+    EXPECT_FALSE(status.Ok());
+    EXPECT_NE(status.message.find("limits.memory_max_bytes"), std::string::npos);
+    EXPECT_EQ(state->submits, 0);
 }
 TEST(BenchRunnerTest, AsyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
 {
@@ -348,9 +410,10 @@ TEST(BenchRunnerTest, CycleRangeIsIndependentOfSingleIoConfiguration)
     config.bench.op = BenchOpType::BATCH_STORE;
     config.bench.batchSize = 2;
     config.bench.ioCount = 12;
+    config.memoryMaxBytes = config.bench.ioCount * config.bench.ioSize;
     KvClientRunner runner(std::make_unique<Client>(state));
     CommandResult result;
-    EXPECT_TRUE(BenchRunner().Run({}, config, runner, result).Ok());
+    ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
     EXPECT_EQ(state->keys.size(), 5U);
     EXPECT_EQ(result.benchMetrics.completedEntries, 12U);
     for (const auto& key : state->keys) {
@@ -389,6 +452,9 @@ TEST_P(BenchBatchTest, SubmitsFullBatchesAndCountTailInKeyOrder)
 
         ASSERT_TRUE(BenchRunner().Run({}, config, runner, result).Ok()) << result.status.message;
         const auto batchCount = (count + batchSize - 1) / batchSize;
+        if (config.bench.executionMode == "sync") {
+            EXPECT_EQ(result.benchMetrics.concurrency, batchCount);
+        }
         EXPECT_EQ(result.benchMetrics.completedOperations, batchCount);
         EXPECT_EQ(result.benchMetrics.completedEntries, count);
         EXPECT_EQ(result.benchMetrics.completedBytes, count * config.bench.ioSize);

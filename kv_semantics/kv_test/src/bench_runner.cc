@@ -30,6 +30,7 @@ namespace {
 
 constexpr int kExitInvalidArgument = 1;
 constexpr int kExitAsuStatusBase = 100;
+constexpr std::uint64_t kSyncMaxInflight = 128;
 
 struct BenchBufferSlot {
     BufferSet buffers;
@@ -424,15 +425,21 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
     if (bench.keyMode != "cycle" && bench.keyMode != "unique") {
         return Status::Error(kExitInvalidArgument, "bench key_mode must be cycle or unique");
     }
-    const bool asynchronous = bench.executionMode == "async";
     const auto timeoutMs = config.asuClientConfig.defaultWaitTimeoutMs;
     if (timeoutMs == 0 || timeoutMs > static_cast<std::uint64_t>(
             std::numeric_limits<std::chrono::microseconds::rep>::max()) / 1000) {
         return Status::Error(kExitInvalidArgument, "bench timeout must be positive and representable");
     }
     const auto timeoutUs = timeoutMs * 1000;
-    const auto baseSlots = timeoutUs / bench.ioIntervalUs + (timeoutUs % bench.ioIntervalUs != 0);
-    const auto slotCount = asynchronous ? baseSlots + baseSlots / 10 + (baseSlots % 10 != 0) : 1;
+    auto slotCount = kSyncMaxInflight;
+    if (bench.executionMode == "async") {
+        const auto baseSlots = timeoutUs / bench.ioIntervalUs + (timeoutUs % bench.ioIntervalUs != 0);
+        slotCount = baseSlots + baseSlots / 10 + (baseSlots % 10 != 0);
+    } else if (bench.ioCount != 0 && bench.warmupSec == 0) {
+        const auto requestCount = bench.ioCount / entryCountPerOperation +
+                                  (bench.ioCount % entryCountPerOperation != 0);
+        slotCount = std::min(slotCount, requestCount);
+    }
     if (slotCount > std::numeric_limits<std::uint32_t>::max() ||
         entryCountPerOperation > std::numeric_limits<std::uint64_t>::max() / slotCount) {
         return Status::Error(kExitInvalidArgument, "bench in-flight buffer count exceeds supported range");
@@ -479,7 +486,7 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
     result.benchMetrics.op = bench.op;
     result.benchMetrics.valueSize = bench.ioSize;
     result.benchMetrics.batchSize = static_cast<std::uint32_t>(entryCountPerOperation);
-    result.benchMetrics.concurrency = static_cast<std::uint32_t>(slotCount);
+    result.benchMetrics.concurrency = static_cast<std::uint32_t>(bufferPool.size());
     result.benchMetrics.warmupSec = bench.warmupSec;
     result.benchMetrics.durationSec = bench.durationSec;
 
@@ -656,10 +663,8 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
                         ++windowErrors;
                         advanceProgressWindow();
                     }
-                } else if (asynchronous) {
-                    pending.push_back({taskId, operationStart, currentEntryCount, slot, isRead});
                 } else {
-                    finish({taskId, operationStart, currentEntryCount, slot, isRead}, false);
+                    pending.push_back({taskId, operationStart, currentEntryCount, slot, isRead});
                 }
                 continue;
             }

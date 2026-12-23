@@ -114,7 +114,7 @@ Supported commands:
 | `batch-retrieve` | Retrieves all selected entries in one ASU client call. |
 | `power-cycle prepare` | Same execution path as `batch-store`/store-like commands. |
 | `power-cycle verify` | Same execution path as retrieve-like commands and always performs value consistency checking. |
-| `bench` | Runs a synchronous, interval-paced benchmark for `store`, `retrieve`, `batch-store`, `batch-retrieve`, or `mix`. |
+| `bench` | Runs an interval-paced benchmark for `store`, `retrieve`, `batch-store`, `batch-retrieve`, or `mix` with a bounded in-flight window. |
 
 ## Common options
 
@@ -359,14 +359,14 @@ These fields are parsed by `kv-test` itself:
 | `kv.count` | Default count for count-based generation. |
 | `limits.memory_max_bytes` | Maximum value payload bytes held by kv-test. For normal commands this limits generated value bytes. For `bench`, this limits the reusable buffer pool. Default is 4 GiB. |
 | `bench.io_size` | Bench value size for one key. Must not exceed the protocol 24-bit length limit `0xFFFFFF`. |
-| `bench.io_interval_us` | Minimum interval between batch submission starts in microseconds. Each batch waits for completion before the next submission. Must be greater than zero. |
-| `bench.concurrency` | Retained for compatibility; effective in-flight count is derived from execution mode. |
+| `bench.io_interval_us` | Minimum interval between request submission starts in microseconds. Must be greater than zero. |
+| `bench.concurrency` | Retained for compatibility. The execution mode and run settings determine pool capacity. |
 | `bench.execution_mode` | `sync` (default) or `async`; CLI: `--execution-mode`. |
 | `bench.key_mode` | `cycle` (default) or `unique`; CLI: `--key-mode`. |
 | `bench.cycle_key_count` | Exact cycle key range size; `0` (default) selects `16 * entries_per_operation`. CLI: `--cycle-key-count <positive n>`. Ignored in unique mode. |
 | `bench.key_prefix` | Bench key prefix, default `b`; CLI: `--prefix`. Independent of `kv.key_prefix`. |
 | `bench.seed` | Bench value generation seed, default `0`; CLI: `--seed`. Independent of `kv.seed`. |
-| `bench.duration_sec` | Measured benchmark duration. Must be greater than zero. |
+| `bench.duration_sec` | Measured submission duration. Must be greater than zero for duration-based runs. |
 | `bench.warmup_sec` | Warmup duration. |
 | `bench.read_ratio` | Read ratio used by `bench mix`. |
 | `bench.write_ratio` | Write ratio used by `bench mix`. |
@@ -577,11 +577,11 @@ consistency checking even when `--check` is omitted.
 ### bench
 
 ```bash
-kv-test bench store --duration 10 --concurrency 1 --io-size 4096
-kv-test bench retrieve --duration 10 --concurrency 1 --io-size 4096
-kv-test bench --op batch-store --batch-size 16 --duration 10 --concurrency 1
-kv-test bench --op batch-retrieve --batch-size 16 --duration 10 --concurrency 1
-kv-test bench mix --read-ratio 70 --write-ratio 30 --duration 10 --concurrency 1
+kv-test bench store --duration 10 --io-size 4096
+kv-test bench retrieve --duration 10 --io-size 4096
+kv-test bench --op batch-store --batch-size 16 --duration 10
+kv-test bench --op batch-retrieve --batch-size 16 --duration 10
+kv-test bench mix --read-ratio 70 --write-ratio 30 --duration 10
 kv-test bench batch-store --duration 10 --progress
 ```
 
@@ -593,7 +593,7 @@ Requirements:
 - `bench.op` must be set by config, positional op, `--op`, or `--bench-op`.
 - `bench.concurrency` must be greater than zero.
 - `bench.io_interval_us` must be greater than zero.
-- `bench.duration_sec` must be greater than zero.
+- At least one of `bench.duration_sec` and `bench.io_count` must be greater than zero.
 - `bench.io_size` must be greater than zero.
 - `bench.io_size` must be less than or equal to `0xFFFFFF`.
 - `read_ratio` and `write_ratio` must each be in `0..100`.
@@ -601,15 +601,16 @@ Requirements:
   zero.
 - For `mix`, `read_ratio + write_ratio` must equal `100`.
 
-The default `bench.execution_mode=sync` submits one batch and waits for completion
-before submitting the next, using one reusable buffer slot. `bench.io_interval_us`
-is the minimum interval between submission starts: a slow IO delays the next
-submission until completion. Single-key versus batch protocol selection is
-independent of this scheduling mode.
+The default `bench.execution_mode=sync` runs the scheduler on the calling thread
+and allows up to 128 requests in flight. Each request occupies one buffer slot,
+including a batch of multiple entries. When all slots are occupied, the scheduler
+waits for any slot to become free, even if earlier requests are still in flight.
+A count-based run with no warmup allocates the smaller of 128 slots and the number
+of requests needed to cover `bench.io_count`, rounded up to include a partial batch.
 
-Set `bench.execution_mode=async` or `--execution-mode async` to submit at
-`bench.io_interval_us` (CLI: `--io-interval-us`) while earlier requests are
-in flight. The fixed buffer pool is sized before the run:
+In both modes, `bench.io_interval_us` (CLI `--io-interval-us`) sets the minimum
+interval between submission starts. With `bench.execution_mode=async` or
+`--execution-mode async`, the timeout and interval determine the fixed pool size.
 
 `base = ceil(wait_timeout_ms * 1000 / io_interval_us)`
 
@@ -617,10 +618,10 @@ in flight. The fixed buffer pool is sized before the run:
 
 Each slot holds one request's payload (`batch_size * io_size` for batch IO).
 For example, timeout 100 ms and interval 1000 us allocate 110 slots. Pool size
-is checked against `limits.memory_max_bytes`; it never grows during a run.
+is checked against `limits.memory_max_bytes` and stays fixed during the run.
 Client/transport in-flight limits must also accommodate the intended load.
-The summary reports effective `max_inflight` as concurrency; `bench.concurrency`
-is retained for configuration compatibility and does not size the pool.
+The summary reports the allocated slot count as concurrency (`max_inflight`).
+`bench.concurrency` is retained for configuration compatibility.
 
 The scheduler consumes completed tasks, and consumes expired tasks with a short
 Wait (at most 1 ms) before recording TIMEOUT and returning their slots. Under the
@@ -752,5 +753,5 @@ kv-test delete --key hello --check
 kv-test store --prefix user- --key-start 100 --key-end 199 --check
 kv-test retrieve --keys-file ./keys.txt --check
 
-kv-test bench batch-store --batch-size 16 --duration 10 --concurrency 1
+kv-test bench batch-store --batch-size 16 --duration 10
 ```
