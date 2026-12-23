@@ -141,7 +141,6 @@ KvTestConfig Config()
     config.bench.op = BenchOpType::STORE;
     config.bench.ioSize = 512;
     config.bench.ioIntervalUs = 1;
-    config.bench.concurrency = 1;
     config.bench.ioCount = 3;
     config.memoryMaxBytes = 4096;
     return config;
@@ -311,15 +310,17 @@ TEST(BenchRunnerTest, PreparationErrorsDoNotCountAsSubmissions)
     EXPECT_EQ(result.benchMetrics.avgSubmitIntervalUs, 0.0);
 }
 
-TEST(BenchRunnerTest, SyncWaitsAt128AndRefillsFromOutOfOrderCompletion)
+class SyncBenchWindowTest : public testing::TestWithParam<int> {};
+
+TEST_P(SyncBenchWindowTest, RefillsAtConfiguredDepth)
 {
-    constexpr int windowSize = 128;
-    constexpr TaskId releasedTask = 64;
+    const int windowSize = GetParam();
+    const auto releasedTask = static_cast<TaskId>(std::max(windowSize / 2, 1));
     auto config = Config();
     config.bench.op = BenchOpType::BATCH_STORE;
     config.bench.batchSize = 2;
     config.bench.ioCount = windowSize * config.bench.batchSize + 1;
-    config.bench.concurrency = 4;
+    config.bench.concurrency = windowSize;
     config.asuClientConfig.defaultWaitTimeoutMs = 1000;
     config.memoryMaxBytes = windowSize * config.bench.batchSize * config.bench.ioSize;
 
@@ -329,9 +330,9 @@ TEST(BenchRunnerTest, SyncWaitsAt128AndRefillsFromOutOfOrderCompletion)
     state->checkCompletion = [&](TaskId id, int submits) {
         if (submits > windowSize) { return true; }
         if (submits < windowSize) { return false; }
-        // First report every task unfinished at capacity. Then release only task 64
-        // until the runner has reused its slot for request 129.
-        if (fullWindowChecks.size() == windowSize) { return id == releasedTask; }
+        // Report every task unfinished at capacity, then release one task while
+        // all the other slots stay busy until another request takes its slot.
+        if (fullWindowChecks.size() == static_cast<std::size_t>(windowSize)) { return id == releasedTask; }
         fullWindowChecks.insert(id);
         return false;
     };
@@ -348,7 +349,11 @@ TEST(BenchRunnerTest, SyncWaitsAt128AndRefillsFromOutOfOrderCompletion)
     EXPECT_EQ(result.benchMetrics.concurrency, windowSize);
     EXPECT_EQ(result.benchMetrics.completedOperations, windowSize + 1);
     EXPECT_EQ(result.benchMetrics.completedEntries, config.bench.ioCount);
+    EXPECT_EQ(state->submittedKeys.back().size(), 1U);
 }
+
+INSTANTIATE_TEST_SUITE_P(ConfiguredConcurrency, SyncBenchWindowTest, testing::Values(1, 4, 128, 129));
+
 TEST(BenchRunnerTest, AsyncCompletesOverlappingRequestsWithIndependentBuffers)
 {
     auto state = std::make_shared<State>();
@@ -376,6 +381,7 @@ TEST(BenchRunnerTest, AsyncRegistrationKeysAreIndependentOfPoolSize)
     state->failWait = false;
     auto config = Config();
     config.bench.executionMode = "async";
+    config.bench.concurrency = 1;
     config.bench.keyPrefix = "1234567";
     config.bench.cycleKeyCount = 2;
     config.bench.ioIntervalUs = 1000;
@@ -430,8 +436,11 @@ TEST(BenchRunnerTest, SyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
 {
     auto state = std::make_shared<State>();
     auto config = Config();
-    config.bench.ioCount = 129;
-    config.memoryMaxBytes = 127 * config.bench.ioSize;
+    config.bench.op = BenchOpType::BATCH_STORE;
+    config.bench.batchSize = 2;
+    config.bench.concurrency = 4;
+    config.bench.ioCount = 9;
+    config.memoryMaxBytes = 4 * 2 * config.bench.ioSize - 1;
     KvClientRunner runner(std::make_unique<Client>(state));
     CommandResult result;
     const auto status = BenchRunner().Run({}, config, runner, result);
@@ -439,6 +448,36 @@ TEST(BenchRunnerTest, SyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
     EXPECT_NE(status.message.find("limits.memory_max_bytes"), std::string::npos);
     EXPECT_EQ(state->submits, 0);
 }
+
+TEST(BenchRunnerTest, RejectsZeroConfiguredConcurrency)
+{
+    auto state = std::make_shared<State>();
+    auto config = Config();
+    config.bench.concurrency = 0;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    const auto status = BenchRunner().Run({}, config, runner, result);
+    EXPECT_FALSE(status.Ok());
+    EXPECT_EQ(status.message, "bench concurrency must be greater than zero");
+    EXPECT_EQ(state->submits, 0);
+}
+
+TEST(BenchRunnerTest, SyncRejectsPoolByteOverflowBeforeSubmitting)
+{
+    auto state = std::make_shared<State>();
+    auto config = Config();
+    config.bench.op = BenchOpType::BATCH_STORE;
+    config.bench.batchSize = std::numeric_limits<std::uint32_t>::max();
+    config.bench.concurrency = std::numeric_limits<std::uint32_t>::max();
+    config.bench.ioCount = std::numeric_limits<std::uint64_t>::max();
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    const auto status = BenchRunner().Run({}, config, runner, result);
+    EXPECT_FALSE(status.Ok());
+    EXPECT_EQ(status.message, "bench buffer pool bytes overflow uint64");
+    EXPECT_EQ(state->submits, 0);
+}
+
 TEST(BenchRunnerTest, AsyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
 {
     auto state = std::make_shared<State>();
@@ -446,7 +485,23 @@ TEST(BenchRunnerTest, AsyncRejectsPoolAboveMemoryLimitBeforeSubmitting)
     config.bench.executionMode = "async";
     KvClientRunner runner(std::make_unique<Client>(state));
     CommandResult result;
-    EXPECT_FALSE(BenchRunner().Run({}, config, runner, result).Ok());
+    const auto status = BenchRunner().Run({}, config, runner, result);
+    EXPECT_FALSE(status.Ok());
+    EXPECT_NE(status.message.find("limits.memory_max_bytes"), std::string::npos);
+    EXPECT_EQ(state->submits, 0);
+}
+
+TEST(BenchRunnerTest, AsyncRejectsWindowAboveSupportedRangeAfterAddingHeadroom)
+{
+    auto state = std::make_shared<State>();
+    auto config = Config();
+    config.bench.executionMode = "async";
+    config.asuClientConfig.defaultWaitTimeoutMs = 4'000'000;
+    KvClientRunner runner(std::make_unique<Client>(state));
+    CommandResult result;
+    const auto status = BenchRunner().Run({}, config, runner, result);
+    EXPECT_FALSE(status.Ok());
+    EXPECT_EQ(status.message, "bench in-flight buffer count exceeds supported range");
     EXPECT_EQ(state->submits, 0);
 }
 TEST(BenchRunnerTest, AsyncPartialBatchUsesRegisteredSlotPrefix)

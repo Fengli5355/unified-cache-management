@@ -360,6 +360,9 @@ Status ArgParser::Parse(int argc, char** argv, CommandOptions& options) const
             if (!status.Ok()) { return status; }
             status = ParseUint32(option, value, options.concurrency);
             if (!status.Ok()) { return status; }
+            if (options.concurrency == 0) {
+                return Status::Error(kExitInvalidArgument, "--concurrency must be greater than zero");
+            }
         } else if (option == "--duration") {
             auto status = requireValue();
             if (!status.Ok()) { return status; }

@@ -208,7 +208,7 @@ limits.memory_max_bytes=4294967296
 
 bench.io_size=4096
 bench.io_interval_us=1000
-bench.concurrency=1
+bench.concurrency=128
 bench.duration_sec=10
 bench.warmup_sec=1
 bench.read_ratio=50
@@ -360,7 +360,7 @@ These fields are parsed by `kv-test` itself:
 | `limits.memory_max_bytes` | Maximum value payload bytes held by kv-test. For normal commands this limits generated value bytes. For `bench`, this limits the reusable buffer pool. Default is 4 GiB. |
 | `bench.io_size` | Bench value size for one key. Must not exceed the protocol 24-bit length limit `0xFFFFFF`. |
 | `bench.io_interval_us` | Minimum interval between request submission starts in microseconds. Must be greater than zero. |
-| `bench.concurrency` | Retained for compatibility. The execution mode and run settings determine pool capacity. |
+| `bench.concurrency` | Maximum outstanding requests in sync mode. Defaults to `128`. Override with `--concurrency <n>`. |
 | `bench.execution_mode` | `sync` (default) or `async`; CLI: `--execution-mode`. |
 | `bench.key_mode` | `cycle` (default) or `unique`; CLI: `--key-mode`. |
 | `bench.cycle_key_count` | Exact cycle key range size; `0` (default) selects `16 * entries_per_operation`. CLI: `--cycle-key-count <positive n>`. Ignored in unique mode. |
@@ -591,7 +591,7 @@ Bench operation can be provided as `kv-test bench <op>` or through `--op` /
 Requirements:
 
 - `bench.op` must be set by config, positional op, `--op`, or `--bench-op`.
-- `bench.concurrency` must be greater than zero.
+- `bench.concurrency` and any explicit `--concurrency` value must be greater than zero.
 - `bench.io_interval_us` must be greater than zero.
 - At least one of `bench.duration_sec` and `bench.io_count` must be greater than zero.
 - `bench.io_size` must be greater than zero.
@@ -602,15 +602,22 @@ Requirements:
 - For `mix`, `read_ratio + write_ratio` must equal `100`.
 
 The default `bench.execution_mode=sync` runs the scheduler on the calling thread
-and allows up to 128 requests in flight. Each request occupies one buffer slot,
-including a batch of multiple entries. When all slots are occupied, the scheduler
-waits for any slot to become free, even if earlier requests are still in flight.
-A count-based run with no warmup allocates the smaller of 128 slots and the number
-of requests needed to cover `bench.io_count`, rounded up to include a partial batch.
+and allows up to `bench.concurrency` requests in flight. Each request occupies
+one buffer slot, including a batch of multiple entries. When all slots are
+occupied, the scheduler waits for any slot to become free, even if earlier
+requests are still in flight. A count-based run with no warmup allocates the
+smaller of `bench.concurrency` and the number of requests needed to cover
+`bench.io_count`, rounded up to include a partial batch.
+
+Existing configs with `bench.concurrency=1` now allow one outstanding request
+in sync mode. Set the value to `128` or pass `--concurrency 128` to use the
+previous window size. `transport.aicpu_send_max_inflight` independently controls
+the AICPU transport worker's in-flight send limit in async send mode.
 
 In both modes, `bench.io_interval_us` (CLI `--io-interval-us`) sets the minimum
 interval between submission starts. With `bench.execution_mode=async` or
-`--execution-mode async`, the timeout and interval determine the fixed pool size.
+`--execution-mode async`, the timeout and interval determine the fixed pool size
+independently of `bench.concurrency`.
 
 `base = ceil(wait_timeout_ms * 1000 / io_interval_us)`
 
@@ -621,7 +628,6 @@ For example, timeout 100 ms and interval 1000 us allocate 110 slots. Pool size
 is checked against `limits.memory_max_bytes` and stays fixed during the run.
 Client/transport in-flight limits must also accommodate the intended load.
 The summary reports the allocated slot count as concurrency (`max_inflight`).
-`bench.concurrency` is retained for configuration compatibility.
 
 The scheduler consumes completed tasks, and consumes expired tasks with a short
 Wait (at most 1 ms) before recording TIMEOUT and returning their slots. Under the

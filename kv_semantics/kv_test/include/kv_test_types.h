@@ -150,7 +150,7 @@ struct BenchConfig {
     BenchOpType op{BenchOpType::UNKNOWN};
     std::uint64_t ioSize{0};
     std::uint64_t ioIntervalUs{0};
-    std::uint32_t concurrency{0};
+    std::uint32_t concurrency{128};
     std::uint64_t durationSec{0};
     std::uint64_t ioCount{0};
     std::uint64_t warmupSec{0};

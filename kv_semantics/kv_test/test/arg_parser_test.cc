@@ -1,3 +1,4 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "arg_parser.h"
 #include <gtest/gtest.h>
 #include <string>
@@ -43,6 +44,25 @@ TEST(ArgParserTest, BenchCountMustBePositive)
 
     EXPECT_FALSE(status.Ok());
     EXPECT_EQ(status.message, "bench --count must be greater than zero");
+}
+
+TEST(ArgParserTest, BenchConcurrencyOverridesOnlyWhenProvided)
+{
+    CommandOptions options;
+    ASSERT_TRUE(ParseArguments({"kv-test", "bench", "store"}, options).Ok());
+    EXPECT_EQ(options.concurrency, 0U);
+
+    ASSERT_TRUE(ParseArguments({"kv-test", "bench", "store", "--concurrency", "4"}, options).Ok());
+    EXPECT_EQ(options.concurrency, 4U);
+}
+
+TEST(ArgParserTest, BenchConcurrencyMustBePositive)
+{
+    CommandOptions options;
+    const auto status = ParseArguments({"kv-test", "bench", "store", "--concurrency", "0"}, options);
+
+    EXPECT_FALSE(status.Ok());
+    EXPECT_EQ(status.message, "--concurrency must be greater than zero");
 }
 
 }  // namespace

@@ -29,7 +29,6 @@ namespace {
 
 constexpr int kExitInvalidArgument = 1;
 constexpr int kExitAsuStatusBase = 100;
-constexpr std::uint64_t kSyncMaxInflight = 128;
 constexpr auto kCompletionPollPeriod = std::chrono::nanoseconds(10'000);
 constexpr std::size_t kChecksPerPollPeriod = 16;
 using Clock = std::chrono::steady_clock;
@@ -550,7 +549,7 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         return Status::Error(kExitInvalidArgument, "bench timeout must be positive and representable");
     }
     const auto timeoutUs = timeoutMs * 1000;
-    auto slotCount = kSyncMaxInflight;
+    std::uint64_t slotCount = bench.concurrency;
     if (bench.executionMode == "async") {
         const auto baseSlots = timeoutUs / bench.ioIntervalUs + (timeoutUs % bench.ioIntervalUs != 0);
         slotCount = baseSlots + baseSlots / 10 + (baseSlots % 10 != 0);
