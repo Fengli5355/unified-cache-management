@@ -666,9 +666,15 @@ locations, which are chosen by the storage backend. Prefix plus decimal index
 must fit the KV key length limit.
 
 Measured runs with errors return failure while retaining successful-operation
-statistics and the final progress window. Entry counts and bytes include
-successful entries reported in partially failed batches. Warmup results are
-excluded from measured statistics.
+statistics and the final progress window. Progress and summary throughput,
+successful operation counts, and latency statistics only credit fully
+successful batches. The `kv_test_bench_store_bytes_total` and
+`kv_test_bench_retrieve_bytes_total` counters use the same rule. A successful
+final batch smaller than the configured batch size contributes its actual
+entries and bytes. An OK client result with no per-entry statuses counts as
+success. If a nonempty status vector has the wrong size or contains a failure
+despite an OK client result, bench reports the batch as `PARTIAL_FAILED`.
+Warmup results are excluded from measured statistics.
 
 The CLI summary's `submit_interval_avg_us` is the elapsed time from the first
 to the last measured submission start divided by the number of gaps between

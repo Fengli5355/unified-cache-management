@@ -14,6 +14,7 @@
 #include <utility>
 #include "key_value_generator.h"
 #include "kv_client_runner.h"
+#include "kv_metrics/metrics.h"
 
 namespace kv::bench {
 namespace {
@@ -23,6 +24,7 @@ struct State {
     std::set<CacheKey> keys;
     std::vector<std::vector<CacheKey>> submittedKeys;
     std::function<bool(TaskId, int)> checkCompletion;
+    std::function<void(TaskId, TaskResult&)> adjustResult;
     std::vector<std::pair<TaskId, int>> waits;
     std::size_t peakInflight{0};
     std::uint64_t completionDelayUs{0};
@@ -105,9 +107,7 @@ public:
                             ? kv::Status::Error(state_->waitError, "wait failed")
                             : kv::Status::OK();
         result.entryStatus.assign(entryCount, result.status);
-        if (result.status.code == StatusCode::PARTIAL_FAILED) {
-            result.entryStatus.front() = kv::Status::OK();
-        }
+        if (state_->adjustResult) { state_->adjustResult(id, result); }
         return result.status;
     }
     kv::Status RegisterRegions(const std::vector<MemoryRegion>& regions,
@@ -627,23 +627,148 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Combine(testing::Values("sync", "async"),
                      testing::Values(1ULL, 63ULL, 64ULL, 65ULL, 128ULL, 0ULL)));
 
-TEST(BenchRunnerTest, CountsOnlySuccessfulEntriesInPartiallyFailedBatch)
+class BenchByteCounters final : public metrics::KvMetricsBackend {
+public:
+    struct Counter {
+        double bytes{0.0};
+        std::size_t updates{0};
+    };
+
+    void UpdateStats(metrics::CachedMetric& metric, double value) noexcept override
+    {
+        if (metric.Name() == "kv_test_bench_store_bytes_total") {
+            store.bytes += value;
+            ++store.updates;
+        } else if (metric.Name() == "kv_test_bench_retrieve_bytes_total") {
+            retrieve.bytes += value;
+            ++retrieve.updates;
+        }
+    }
+
+    void UpdateStats(const metrics::MetricUpdate* updates, std::size_t count) noexcept override
+    {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (updates[i].metric != nullptr) { UpdateStats(*updates[i].metric, updates[i].value); }
+        }
+    }
+
+    Counter store;
+    Counter retrieve;
+};
+
+class BenchBatchMetricsTest : public testing::TestWithParam<const char*> {
+protected:
+    void SetUp() override
+    {
+        config.bench.op = BenchOpType::MIX;
+        config.bench.readRatio = 2;
+        config.bench.writeRatio = 98;
+        config.bench.batchSize = 2;
+        config.bench.executionMode = GetParam();
+        config.bench.ioIntervalUs = 2000;
+        config.asuClientConfig.defaultWaitTimeoutMs = 100;
+        config.memoryMaxBytes = 64 * 1024;
+        state->failWait = false;
+        ASSERT_TRUE(metrics::InstallBackend(counters));
+    }
+
+    void TearDown() override { metrics::Shutdown(); }
+
+    Status Run(std::uint64_t count, CommandResult& result)
+    {
+        config.bench.ioCount = count;
+        KvClientRunner runner(std::make_unique<Client>(state));
+        return BenchRunner().Run({}, config, runner, result);
+    }
+
+    KvTestConfig config = Config();
+    std::shared_ptr<State> state = std::make_shared<State>();
+    std::shared_ptr<BenchByteCounters> counters = std::make_shared<BenchByteCounters>();
+};
+
+void PartiallyFailBatch(TaskResult& result)
 {
-    auto config = Config();
-    config.bench.op = BenchOpType::BATCH_STORE;
-    config.bench.batchSize = 2;
-    config.bench.cycleKeyCount = 1;
-    config.bench.ioCount = 5;
-    auto state = std::make_shared<State>();
-    state->waitError = StatusCode::PARTIAL_FAILED;
-    KvClientRunner runner(std::make_unique<Client>(state));
+    result.status = kv::Status::Error(StatusCode::PARTIAL_FAILED, "partially failed batch");
+    result.entryStatus.back() = kv::Status::Error(StatusCode::IO_ERROR, "failed entry");
+}
+
+TEST_P(BenchBatchMetricsTest, CreditsOnlySuccessfulReadAndWriteBatchesIncludingShortTail)
+{
+    state->adjustResult = [](TaskId id, TaskResult& result) {
+        if (id == 2 || id == 3) { PartiallyFailBatch(result); }
+    };
     CommandResult result;
 
-    EXPECT_FALSE(BenchRunner().Run({}, config, runner, result).Ok());
+    EXPECT_FALSE(Run(7, result).Ok());
+    EXPECT_EQ(result.taskResult.status.code, StatusCode::PARTIAL_FAILED);
     EXPECT_EQ(result.benchMetrics.completedOperations, 2U);
-    EXPECT_EQ(result.benchMetrics.completedEntries, 4U);
-    EXPECT_EQ(result.benchMetrics.completedBytes, 4 * config.bench.ioSize);
-    EXPECT_EQ(result.benchMetrics.errorCount, 1U);
+    EXPECT_EQ(result.benchMetrics.completedEntries, 3U);
+    EXPECT_EQ(result.benchMetrics.completedBytes, 3 * config.bench.ioSize);
+    EXPECT_EQ(result.benchMetrics.errorCount, 2U);
+    EXPECT_EQ(counters->retrieve.bytes, 2 * config.bench.ioSize);
+    EXPECT_EQ(counters->retrieve.updates, 1U);
+    EXPECT_EQ(counters->store.bytes, config.bench.ioSize);
+    EXPECT_EQ(counters->store.updates, 1U);
 }
+
+TEST_P(BenchBatchMetricsTest, AllPartiallyFailedBatchesHaveZeroThroughput)
+{
+    state->adjustResult = [](TaskId, TaskResult& result) { PartiallyFailBatch(result); };
+    CommandResult result;
+
+    EXPECT_FALSE(Run(8, result).Ok());
+    const auto& stats = result.benchMetrics;
+    EXPECT_EQ(stats.errorCount, 4U);
+    EXPECT_EQ(stats.completedOperations, 0U);
+    EXPECT_EQ(stats.completedEntries, 0U);
+    EXPECT_EQ(stats.completedBytes, 0U);
+    EXPECT_EQ(stats.avgIops, 0.0);
+    EXPECT_EQ(stats.avgBatchIops, 0.0);
+    EXPECT_EQ(stats.avgBandwidthBytesPerSec, 0.0);
+    EXPECT_EQ(stats.latency.avgUs, 0.0);
+    ASSERT_FALSE(stats.realtimeSamples.empty());
+    std::uint64_t windowErrors = 0;
+    for (const auto& sample : stats.realtimeSamples) {
+        windowErrors += sample.errorCount;
+        EXPECT_EQ(sample.iops, 0.0);
+        EXPECT_EQ(sample.bandwidthBytesPerSec, 0.0);
+        EXPECT_EQ(sample.avgLatencyUs, 0.0);
+    }
+    EXPECT_EQ(windowErrors, 4U);
+    EXPECT_EQ(counters->retrieve.updates, 0U);
+    EXPECT_EQ(counters->store.updates, 0U);
+}
+
+TEST_P(BenchBatchMetricsTest, CreditsOkWithAbsentStatusesButRejectsFailedOrIncompleteStatuses)
+{
+    state->adjustResult = [](TaskId id, TaskResult& result) {
+        if (id == 1) {
+            result.entryStatus.back() = kv::Status::Error(StatusCode::IO_ERROR, "failed entry");
+        } else if (id == 2) {
+            result.entryStatus.pop_back();
+        } else {
+            result.entryStatus.clear();
+        }
+    };
+    CommandResult result;
+
+    EXPECT_FALSE(Run(6, result).Ok());
+    EXPECT_EQ(result.taskResult.status.code, StatusCode::PARTIAL_FAILED);
+    EXPECT_FALSE(result.taskResult.entryStatus.empty());
+    EXPECT_EQ(result.benchMetrics.completedOperations, 1U);
+    EXPECT_EQ(result.benchMetrics.completedEntries, 2U);
+    EXPECT_EQ(result.benchMetrics.completedBytes, 2 * config.bench.ioSize);
+    EXPECT_EQ(result.benchMetrics.errorCount, 2U);
+    std::uint64_t windowErrors = 0;
+    for (const auto& sample : result.benchMetrics.realtimeSamples) {
+        windowErrors += sample.errorCount;
+    }
+    EXPECT_EQ(windowErrors, 2U);
+    EXPECT_EQ(counters->retrieve.updates, 0U);
+    EXPECT_EQ(counters->store.bytes, 2 * config.bench.ioSize);
+    EXPECT_EQ(counters->store.updates, 1U);
+}
+
+INSTANTIATE_TEST_SUITE_P(SyncAndAsync, BenchBatchMetricsTest, testing::Values("sync", "async"));
 }  // namespace
 }  // namespace kv::bench

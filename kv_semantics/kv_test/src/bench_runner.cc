@@ -167,8 +167,6 @@ struct BenchBufferSlot {
 struct OperationOutcome {
     Status status;
     double latencyUs{0.0};
-    std::size_t successfulEntries{0};
-    bool isRead{false};
     kv::TaskResult taskResult;
 };
 
@@ -468,34 +466,28 @@ Status PrepareBenchOperation(const KvTestConfig& config, BenchBufferSlot& slot,
     return BindRegisteredBuffers(buffers);
 }
 
-OperationOutcome WaitBenchOperation(const KvTestConfig& config, KvClientRunner& clientRunner,
-                                    kv::TaskId taskId,
-                                    std::chrono::steady_clock::time_point operationStart,
-                                    std::size_t entryCount, bool isRead,
-                                    std::uint64_t waitTimeoutMs = 0)
+OperationOutcome WaitBenchOperation(KvClientRunner& clientRunner, const PendingOperation& operation,
+                                    std::uint64_t waitTimeoutMs)
 {
     CommandResult operationResult;
-    auto opStatus =
-        clientRunner.Wait(taskId, waitTimeoutMs == 0 ? config.asuClientConfig.defaultWaitTimeoutMs
-                                                   : waitTimeoutMs, operationResult);
+    auto opStatus = clientRunner.Wait(operation.taskId, waitTimeoutMs, operationResult);
     const auto operationEnd = std::chrono::steady_clock::now();
 
     OperationOutcome outcome;
     outcome.status = opStatus;
     outcome.taskResult = std::move(operationResult.taskResult);
     outcome.latencyUs =
-        std::chrono::duration<double, std::micro>(operationEnd - operationStart).count();
+        std::chrono::duration<double, std::micro>(operationEnd - operation.startedAt).count();
     const auto& entryStatuses = outcome.taskResult.entryStatus;
-    // A timeout may carry an incomplete snapshot with entries still marked OK.
-    if (opStatus.Ok() && entryStatuses.empty()) {
-        outcome.successfulEntries = entryCount;
-    } else if ((opStatus.Ok() || outcome.taskResult.status.code == kv::StatusCode::PARTIAL_FAILED) &&
-               entryStatuses.size() == entryCount) {
-        outcome.successfulEntries = std::count_if(
-            entryStatuses.begin(), entryStatuses.end(),
-            [](const kv::Status& entryStatus) { return entryStatus.ok(); });
+    if (outcome.status.Ok() && !entryStatuses.empty() &&
+        (entryStatuses.size() != operation.entryCount ||
+         std::any_of(entryStatuses.begin(), entryStatuses.end(),
+                     [](const kv::Status& status) { return !status.ok(); }))) {
+        constexpr auto code = kv::StatusCode::PARTIAL_FAILED;
+        outcome.taskResult.status = kv::Status::Error(code, "bench batch returned invalid entry statuses");
+        outcome.status = Status::Error(kExitAsuStatusBase + static_cast<int>(code),
+                                       outcome.taskResult.status.message);
     }
-    outcome.isRead = isRead;
     return outcome;
 }
 
@@ -667,26 +659,24 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
             }
         };
 
-        auto recordOutcome = [&](const OperationOutcome& outcome) {
+        auto recordOutcome = [&](const OperationOutcome& outcome, const PendingOperation& operation) {
             if (!collectStats) { return; }
-            const auto bytes = outcome.successfulEntries * bench.ioSize;
-            result.benchMetrics.completedEntries += outcome.successfulEntries;
-            result.benchMetrics.completedBytes += bytes;
-            windowEntryCount += outcome.successfulEntries;
-            windowBytes += bytes;
-            if (bytes != 0) {
-                metrics::UpdateStats(outcome.isRead ? KV_METRIC("kv_test_bench_retrieve_bytes_total")
-                                                    : KV_METRIC("kv_test_bench_store_bytes_total"),
-                                     static_cast<double>(bytes));
-            }
             if (!outcome.status.Ok()) {
                 ++result.benchMetrics.errorCount;
                 ++windowErrors;
             } else {
+                const auto bytes = operation.entryCount * bench.ioSize;
+                result.benchMetrics.completedEntries += operation.entryCount;
+                result.benchMetrics.completedBytes += bytes;
+                windowEntryCount += operation.entryCount;
+                windowBytes += bytes;
                 measuredLatenciesUs.push_back(outcome.latencyUs);
                 ++result.benchMetrics.completedOperations;
                 ++windowOperationCount;
                 windowLatencyUs += outcome.latencyUs;
+                metrics::UpdateStats(operation.isRead ? KV_METRIC("kv_test_bench_retrieve_bytes_total")
+                                                      : KV_METRIC("kv_test_bench_store_bytes_total"),
+                                     static_cast<double>(bytes));
             }
             advanceProgressWindow();
         };
@@ -700,17 +690,15 @@ Status BenchRunner::Run(const CommandOptions& options, const KvTestConfig& confi
         const auto finish = [&](const PendingOperation& operation, bool expired) {
             // Expired requests are consumed once. The Client/Server timeout contract
             // permits immediate slot reuse; never poll an expired task again.
-            auto outcome = WaitBenchOperation(config, clientRunner, operation.taskId,
-                operation.startedAt, operation.entryCount, operation.isRead, expired ? 1 : timeoutMs);
+            auto outcome = WaitBenchOperation(clientRunner, operation, expired ? 1 : timeoutMs);
             if (expired) {
-                outcome.successfulEntries = 0;
                 outcome.taskResult.status = kv::Status::Error(kv::StatusCode::TIMEOUT,
                                                               "bench request deadline exceeded");
                 outcome.taskResult.entryStatus.assign(operation.entryCount, outcome.taskResult.status);
                 outcome.status = Status::Error(kExitAsuStatusBase + static_cast<int>(kv::StatusCode::TIMEOUT),
                                                outcome.taskResult.status.message);
             }
-            recordOutcome(outcome);
+            recordOutcome(outcome, operation);
             if (!outcome.status.Ok()) {
                 result.taskResult = outcome.taskResult;
                 phaseStatus = outcome.status;
